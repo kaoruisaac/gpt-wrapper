@@ -54,13 +54,30 @@ pub struct Runtime {
 }
 
 pub fn dispatch(app: &AppHandle, input: Input) {
+    dispatch_guarded(app, input, None);
+}
+pub(super) fn dispatch_guarded(
+    app: &AppHandle,
+    input: Input,
+    guard: Option<crate::switch_tabs_gesture::Validator>,
+) {
     let target = app.clone();
     let _ = app.run_on_main_thread(move || {
+        if guard.as_ref().is_some_and(|g| !g()) {
+            return;
+        }
         let state = target.state::<super::Devices>();
         let valid = state.host.lock().is_ok_and(|h| {
             if matches!(
                 input.kind,
-                Kind::SwitchDown | Kind::SwitchUp | Kind::SwitchCancel | Kind::SwitchLegacy
+                Kind::SwitchDown
+                    | Kind::SwitchUp
+                    | Kind::SwitchCancel
+                    | Kind::SwitchLegacy
+                    | Kind::TabDown
+                    | Kind::TabUp
+                    | Kind::TabCancel
+                    | Kind::TabHold
             ) {
                 false // Tab switching is dispatched directly by the control receiver.
             } else if input.kind == Kind::Cancel {
@@ -93,7 +110,14 @@ pub fn dispatch(app: &AppHandle, input: Input) {
             tracker.clear_deferred_submits();
         }
         match input.kind {
-            Kind::SwitchDown | Kind::SwitchUp | Kind::SwitchCancel | Kind::SwitchLegacy => {
+            Kind::SwitchDown
+            | Kind::SwitchUp
+            | Kind::SwitchCancel
+            | Kind::SwitchLegacy
+            | Kind::TabDown
+            | Kind::TabUp
+            | Kind::TabCancel
+            | Kind::TabHold => {
                 unreachable!()
             }
             Kind::Down => crate::handle_ptt_event(

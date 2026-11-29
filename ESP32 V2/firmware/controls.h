@@ -5,11 +5,12 @@ uint32_t pressSeq=0,segmentSeq=0,comboSeq=0;
 bool suppressSend=false,submitArmed=false;
 String controlMode="IDLE";
 struct PendingControl {String base;uint32_t seq=0,at=0,sent=0;uint8_t attempts=0;};
-PendingControl controls[9];
+// 64 reliable edges + independent coalescing slots for PTT STATE and raw snapshots.
+PendingControl controls[66];
 void clearControls(){for(auto &c:controls)c=PendingControl();}
 void closeRuntime(){
   permitted=false;dictationReady=false;submitReady=false;runtimeArmed=false;submitArmed=false;
-  switchTabArmed=false;switchTabActive=false;
+  rawButtons.reset();
   pressSeq=segmentSeq=comboSeq=0;suppressSend=false;controlMode="IDLE";clearControls();
 }
 void controlEvent(const char *action){
@@ -26,7 +27,7 @@ void controlEvent(const char *action){
     String(management?0:(ptt&&(controlMode=="TALK"||controlMode=="COMBO")))+"|"+String(management?0:submit)+"|"+(management?String("IDLE"):controlMode)+"|"+
     String(management?0:pressSeq)+"|"+String(management?0:segmentSeq)+"|"+String(management?0:comboSeq)+"|"+String(management?0:suppressSend);
   int slot=-1;
-  if(a=="STATE")slot=8;else for(int i=0;i<8;i++)if(!controls[i].seq){slot=i;break;}
+  if(a=="STATE")slot=64;else if(a.startsWith("BUTTON_STATE:"))slot=65;else for(int i=0;i<64;i++)if(!controls[i].seq){slot=i;break;}
   // Ambiguous input is never replayed after reconnect. STATE may repair holds.
   if(slot<0){permitted=false;revoke();return;}
   controls[slot]={base,next,millis(),millis(),1};send(sign(base),hostIP,hostPort);

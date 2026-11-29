@@ -5,8 +5,9 @@ Connect each normally open button between its pin and GND. PTT uses D0/GPIO1,
 Submit uses D1/GPIO2, and Switch Tabs uses **D3/GPIO4**. All use internal pullups.
 PDM CLK is GPIO42 and DATA is GPIO41, with 16kHz mono signed16 PCM and 320 samples
 per 20ms. LED GPIO21 is active low.
-Firmware **0.5.1** adds Switch Tabs Down / Up / Cancel events to the existing X1 controls, Combo, Host permission
-lease, P8AU AES-256-GCM audio, and Security-1 provisioning.
+Firmware **0.7.0** reports raw Submit/Switch GPIO evidence. Rust alone decides
+single/combo and short/long actions. Existing X1 PTT controls, Combo, Host permission
+lease, P8AU AES-256-GCM audio, and Security-1 provisioning remain in place.
 The pairing blob layout/schema is unchanged; a valid existing formal PAIRED
 record is retained during a normal compatible upload. No erase-all is used.
 
@@ -26,37 +27,125 @@ even without a Host. A fresh independent Submit requires Submit readiness, which
 is separate from audio readiness. Permission lease expiry rotates the session;
 reconnection never resumes a held press.
 
-Switch Tabs uses the same Rust App long/short-press state machine as the user-defined
-keyboard Shortcut (default Ctrl + +). Releasing before **400ms** advances to the next
-visible Tab and wraps to the first. Holding at least **400ms** creates and activates
-one new Tab immediately; releasing afterward does not switch tabs. A long hold
-never creates additional tabs. The App measures time between authenticated,
-received Down and Up edges, so network delays can affect near-boundary results.
-With one tab, short press has no effect.
+Switch Tabs retains the keyboard Shortcut behavior (default Ctrl + +): release
+before **400ms** to cycle visible Tabs; hold at least **400ms** to create one Tab.
+With one Tab, short press has no effect. Raw device input uses device timestamps
+in the unified Rust arbitrator; keyboard and legacy firmware retain their existing
+paths. A raw session never enters either legacy device gesture timer.
 
-The board independently debounces D3/GPIO4 for 25ms and reports only physical
-`SWITCH_DOWN`, `SWITCH_UP` and, when a gesture is interrupted, `SWITCH_CANCEL`.
-It does **not** decide press duration. The board must be authenticated, compatible,
-paired, Wi-Fi-only, and have current Submit permission from the selected, unlocked
-Windows Host. Audio Ready is independent. PTT, Submit, Combo or reset cancels a
-pending Switch gesture. Reconnecting while the button is held does not replay it;
-release and press again. Window visibility follows existing keyboard behavior.
+The board independently debounces each GPIO for 25ms and immediately reports every
+atomic change of PTT/Submit/Switch/safety state. It makes no Submit/Switch gesture
+or action decisions and has no 100ms/400ms button policy. PTT local audio gating,
+suppress-send, five-second physical reset, and provisioning remain local safety
+responsibilities. Reconnect requires all-released evidence and a fresh press.
 
-The optional BLE capability `switchTab1` advertises the button. The three actions
-use the existing HMAC-authenticated 14-field X1 event body, sequence and ACK.
-The Host deduplicates retransmissions and rejects stale sessions and illegal input.
-The existing `SWITCH_TAB` from earlier V2 firmware is accepted as a legacy short
-press by updated Windows apps. Install the updated App before uploading 0.5.1:
-an older App does not understand the new actions and can time out the session.
-The ACK acknowledges delivery, not that the tab operation succeeded.
+## Host Submit + Switch arbitration and desktop shortcuts (0.7.0)
+
+Press Submit and Switch in either order, with their **debounced down edges at most
+100ms apart and physically overlapping**. Duration starts at the second edge:
+release the first key before **400ms** to close the current visible provider's
+active Tab; hold for **400ms** to hide the App to the tray once. Releasing after
+the long action does nothing. Release both keys before another gesture. Closing
+uses the ordinary Tab close path, including running replies and last-tab behavior.
+Hiding preserves Tabs and generation; restore the App from the tray as usual.
+Both new actions do nothing while tray-hidden or while Settings has focus.
+
+An independent Submit waits for proof that its inclusive 100ms event-time window
+has ended (or an earlier release proves no overlap), once per press. Normal
+25ms snapshots produce a held Submit decision within 125ms of the debounced down
+edge, plus transport/main-thread latency; early release can be immediate. Switch starts its original 400ms clock immediately. A second key
+more than 100ms late suppresses the remaining overlapping input until both keys
+release; an already completed single action is never reversed. PTT takes priority,
+including raw PTT during a three-key overlap. The existing PTT + Submit audio gate,
+suppress-send and five-second physical reset are unchanged.
+
+Windows and macOS Settings → Shortcuts add **Close Tab: Ctrl+Minus** and
+**Hide to Tray: Ctrl+Shift+Minus**, with the existing multiple bindings, limits,
+save/reset and registration rollback. The older macOS defaults keep Control +
+Command. A binding outside its own action's platform defaults counts as custom:
+it wins over another action's default, whose value is retained and shown as
+overridden in Settings. Custom/custom duplicates are rejected. No migration state
+or alternative default allocation is introduced. Keyboard repeats and releases
+never execute another close/hide action.
+
+### Raw protocol and bounded transport
+
+The optional BLE capability and session-bound signed X1 T/U negotiation use
+`buttonEdges1`, distinct from legacy `submitSwitch1`. Firmware waits for a matching
+signed `X1|U|device|deviceNonce|hostNonce|buttonEdges1` before reporting raw input.
+The corresponding request is `X1|T|...|buttonEdges1`. This grants no permission and
+renews neither PTT nor audio leases. The existing signed 14-field X1 E/A envelope,
+source validation, replay protection and permission checks are retained.
+
+Two action metadata formats are HMAC-covered:
+
+- `BUTTON_EDGE:<watermark>:<millis>:<mask>`: every atomic debounced state/safety change,
+  with its own reliable ACK/retry slot and an incrementing contiguous watermark.
+- `BUTTON_STATE:<watermark>:<millis>:<mask>`: generic snapshots every 25ms, carrying
+  the last edge watermark. The first snapshot has watermark zero. Snapshots can
+  be coalesced, but never overwrite unacknowledged edges or the ordinary PTT STATE.
+
+Mask bits are actual debounced PTT=1, Submit=2, Switch=4, safety inhibit=8. Inhibit
+includes raw PTT before debounce, the latched local PTT+Submit safety condition,
+reset and missing Submit permission. The normal X1 PTT field still expresses its
+original audio/control state; the raw mask supplies actual GPIO state separately.
+Device millis is canonical unsigned 32-bit, including its full wrap range. Rust
+unwraps forward deltas and validates them against its monotonic clock (1200ms
+bound); only proven all-released boundaries refresh the clock anchor.
+
+Rust buffers at most 64 out-of-order edges, and uses a snapshot only after all
+edges through its watermark have been processed. It never infers a held key from
+an arrival timer or a missing Up. Physical 100ms/400ms thresholds are unchanged by
+network latency. Inclusive 100ms combos require proof strictly beyond 100ms before
+a held single Submit can fire; Switch timing starts at its own down, combo timing
+at the second down. Missing releases have a ten-second watchdog in both Host and
+event time. Safety cancellation invalidates queued main-thread work.
+
+An unresolved gap waits at most 1200ms. A gap timeout, queue overflow or impossible
+clock/state evidence cancels actions and drops the peer; ordinary permission expiry
+then rotates the firmware session and reconnects automatically. New nonces and
+all-released evidence prevent delayed old packets from replaying actions. No pairing
+reset is required. A normal PTT safety cancellation drains input until all released;
+PTT STATE sequence barriers also reject delayed raw work predating that cancellation.
+
+Firmware has 64 reliable event slots plus separate PTT STATE and raw snapshot slots.
+Retries stay at 180ms, at most five sends, with the existing 1200ms ACK deadline.
+An exhausted queue revokes the session instead of dropping an edge. The loop adds
+no waits; it emits at most one raw packet per sampling pass, retaining the existing
+bounded receive/retry loop and separate audio worker. Generic snapshots are 40/s;
+including ACKs, control payload is under about 20KB/s at maximum field widths,
+plus edge traffic/retries and existing PTT control traffic. Actual Wi-Fi jitter and
+audio continuity still require hardware acceptance; compilation and pure fixtures
+are not a hardware throughput measurement. ACK means delivery, not action success.
+
+### Upgrade and compatibility
+
+**Upgrade the App first, then upload 0.7.0 using the explicit approval procedure
+below.** The new Host retains legacy `SUBMIT`, `SWITCH_TAB`, `SWITCH_DOWN/UP/CANCEL`,
+and 0.6.0 `submitSwitch1` / `SUBMIT_PRESS/TAP` / `TAB_*` behavior. Those firmware
+versions cannot supply missing raw edges; only `buttonEdges1` firmware moves all
+Submit/Switch decisions to Rust. New firmware emits no legacy Submit/Switch or
+TAB actions. An old Host cannot confirm `buttonEdges1`: Submit/Switch stay inactive,
+while PTT and physical reset remain available. Update the App and release both keys.
+
+Pairing NVS, keys and schema remain unchanged. No automatic upload, erase or reset
+is performed. ESP32 V1 and Android are unchanged. Shared actions/shortcuts remain
+platform-common Rust; macOS ESP32 backend is still unavailable, and macOS compilation
+and native shortcut/hardware checks were not run in this Windows checkout. This
+follow-up changes no SDK/dependencies; these protocol/build notes and the root README
+are the relevant developer documentation updates.
 
 ## Build (no board changes)
 
 From the repository root, with Arduino CLI on PATH:
 
 ```powershell
-arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3:USBMode=hwcdc,CDCOnBoot=default --build-path .agent_temp/esp32-v2-switch-tabs/build-v2 'ESP32 V2/firmware'
+arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3:USBMode=hwcdc,CDCOnBoot=default --build-path .agent_temp/esp32-v2-submit-switch-combo/build-v2 'ESP32 V2/firmware'
 cargo test --manifest-path src-tauri/Cargo.toml --locked
+npx tsc --noEmit
+node --test tests/*.test.cjs src-tauri/tests/*.test.cjs
+clang++ -std=c++17 tests/esp32-tab-buttons.cpp -o .agent_temp/esp32-v2-submit-switch-combo/tab-buttons-test.exe
+& ./.agent_temp/esp32-v2-submit-switch-combo/tab-buttons-test.exe
 npm run frontend:build
 cargo build --manifest-path src-tauri/Cargo.toml --locked
 ```
@@ -88,7 +177,7 @@ After approval, identify the correct USB board with `arduino-cli board list`, th
 
 ```powershell
 $port = Read-Host 'Confirmed USB board port'
-arduino-cli upload --port $port --fqbn esp32:esp32:XIAO_ESP32S3:USBMode=hwcdc,CDCOnBoot=default --input-dir .agent_temp/esp32-v2-switch-tabs/build-v2 'ESP32 V2/firmware'
+arduino-cli upload --port $port --fqbn esp32:esp32:XIAO_ESP32S3:USBMode=hwcdc,CDCOnBoot=default --input-dir .agent_temp/esp32-v2-submit-switch-combo/build-v2 'ESP32 V2/firmware'
 ```
 
 `COM5` was only an enumeration candidate during development; confirm the attached

@@ -19,6 +19,8 @@ mod provider;
 mod shortcut_settings;
 mod standby_navigation;
 mod switch_tabs_gesture;
+mod tab_combo_gesture;
+mod raw_buttons;
 mod tab_completion_notifications;
 
 use general_settings::GeneralSettingsState;
@@ -504,6 +506,13 @@ impl TabManager {
             None
         };
         Ok((was_active, replacement))
+    }
+
+    fn desktop_close_target(&self) -> Result<Option<usize>, String> {
+        self.ensure_not_switching()?;
+        Ok(self.active_tab_id.filter(|id| {
+            Some(*id) != self.standby_ptt_tab_id && self.ensure_visible_tab(*id).is_ok()
+        }))
     }
 
     fn next_visible_tab_id(&self) -> Option<usize> {
@@ -2344,6 +2353,60 @@ fn cycle_tab_internal(app_handle: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DesktopAction {
+    CloseTab,
+    HideToTray,
+}
+
+fn hide_main_to_tray(app: &AppHandle) -> Result<(), String> {
+    let window = app
+        .get_window(MAIN_WINDOW_LABEL)
+        .ok_or("main window is missing")?;
+    app.state::<TrayVisibilityState>()
+        .tray_hidden
+        .store(true, Ordering::SeqCst);
+    app.state::<PttState>().0.clear_deferred_submits();
+    background_project_switcher::dismiss(app);
+    if let Err(error) = window.hide() {
+        app.state::<TrayVisibilityState>()
+            .tray_hidden
+            .store(false, Ordering::SeqCst);
+        return Err(error.to_string());
+    }
+    ensure_standby_ptt_tab(app)
+}
+
+pub(crate) fn desktop_action_allowed(app: &AppHandle) -> bool {
+    !app.state::<TrayVisibilityState>()
+        .tray_hidden
+        .load(Ordering::SeqCst)
+        && !settings_has_focus(app)
+        && app.state::<PttState>().0.safe_for_background_switch()
+}
+
+// Call on the main thread; both keyboard and authenticated device gestures use this path.
+pub(crate) fn perform_desktop_action(app: &AppHandle, action: DesktopAction) -> Result<(), String> {
+    if !desktop_action_allowed(app) {
+        return Ok(());
+    }
+    match action {
+        DesktopAction::HideToTray => hide_main_to_tray(app),
+        DesktopAction::CloseTab => {
+            let target = {
+                let state = app.state::<TabState>();
+                let tabs = state.lock()?;
+                tabs.desktop_close_target()?
+            };
+            if let Some(id) = target {
+                close_tab_internal(app, id)?;
+                refresh_tab_host(app);
+            }
+            Ok(())
+        }
+    }
+}
+
 fn close_tab_internal(app_handle: &AppHandle, tab_id: usize) -> Result<TabSnapshot, String> {
     let state = app_handle.state::<TabState>();
     {
@@ -3639,6 +3702,7 @@ fn handle_ptt_event(app_handle: &AppHandle, event: PttEvent, tracker: &Arc<PttTr
             | PttEvent::SubmitKeyboard(_)
     ) {
         switch_tabs_gesture::cancel_all(app_handle);
+        tab_combo_gesture::cancel_all(app_handle);
     }
     // Tray-only Submit must never borrow a pending PTT target or a deferred Send.
     // Run before the foreground defer/target routing; this path needs no active tab.
@@ -3989,6 +4053,7 @@ struct KeyboardShortcutState {
     ptt_keys_down: Arc<Mutex<HashSet<u32>>>,
     submit_keys_down: Arc<Mutex<HashSet<u32>>>,
     switch_tabs_keys_down: Arc<Mutex<HashSet<u32>>>,
+    desktop_keys_down: Arc<Mutex<HashSet<u32>>>,
 }
 
 impl KeyboardShortcutState {
@@ -3999,6 +4064,7 @@ impl KeyboardShortcutState {
             ptt_keys_down: Arc::new(Mutex::new(HashSet::new())),
             submit_keys_down: Arc::new(Mutex::new(HashSet::new())),
             switch_tabs_keys_down: Arc::new(Mutex::new(HashSet::new())),
+            desktop_keys_down: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -4007,6 +4073,9 @@ impl KeyboardShortcutState {
             held.clear();
         }
         if let Ok(mut held) = self.submit_keys_down.lock() {
+            held.clear();
+        }
+        if let Ok(mut held) = self.desktop_keys_down.lock() {
             held.clear();
         }
         if let Ok(mut held) = self.switch_tabs_keys_down.lock() {
@@ -4022,13 +4091,23 @@ fn settings_has_focus(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
+fn desktop_shortcut_press(held: &mut HashSet<u32>, id: u32, state: ShortcutState) -> bool {
+    match state {
+        ShortcutState::Pressed => held.insert(id),
+        ShortcutState::Released => {
+            held.remove(&id);
+            false
+        }
+    }
+}
+
 fn register_keyboard_shortcuts(
     app: &AppHandle,
     settings: &ShortcutSettings,
     tracker: &Arc<PttTracker>,
     keyboard: &KeyboardShortcutState,
 ) -> Result<(), String> {
-    let (ptt, submit, switch_tabs) = parse_and_validate(settings)?;
+    let (ptt, submit, switch_tabs, close_tab, hide_to_tray) = parse_and_validate(settings)?;
     for (index, shortcut) in ptt.into_iter().enumerate() {
         let held = Arc::clone(&keyboard.ptt_keys_down);
         let tracker = Arc::clone(tracker);
@@ -4060,11 +4139,7 @@ fn register_keyboard_shortcuts(
                 }
             })
             .map_err(|error| {
-                format!(
-                    "無法註冊 PTT 快捷鍵 {}（{}）：{error}",
-                    index + 1,
-                    settings.ptt[index]
-                )
+                format!("無法註冊 PTT 快捷鍵 {}（{}）：{error}", index + 1, shortcut)
             })?;
     }
 
@@ -4098,7 +4173,7 @@ fn register_keyboard_shortcuts(
                 format!(
                     "無法註冊 Submit 快捷鍵 {}（{}）：{error}",
                     index + 1,
-                    settings.submit[index]
+                    shortcut
                 )
             })?;
     }
@@ -4138,9 +4213,35 @@ fn register_keyboard_shortcuts(
                 format!(
                     "無法註冊 Switch Tabs 快捷鍵 {}（{}）：{error}",
                     index + 1,
-                    settings.switch_tabs[index]
+                    shortcut
                 )
             })?;
+    }
+    for (action, bindings) in [
+        (DesktopAction::CloseTab, close_tab),
+        (DesktopAction::HideToTray, hide_to_tray),
+    ] {
+        for shortcut in bindings {
+            let held = Arc::clone(&keyboard.desktop_keys_down);
+            app.global_shortcut()
+                .on_shortcut(shortcut, move |app, shortcut, event| {
+                    let Ok(mut pressed) = held.lock() else {
+                        return;
+                    };
+                    // Latch even when ineligible: a held key must not fire upon changing focus/visibility.
+                    if !desktop_shortcut_press(&mut pressed, shortcut.id(), event.state()) {
+                        return;
+                    }
+                    drop(pressed);
+                    let target = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        if let Err(error) = perform_desktop_action(&target, action) {
+                            eprintln!("[gpt-wrapper] {action:?} failed: {error}");
+                        }
+                    });
+                })
+                .map_err(|error| format!("無法註冊 {action:?} 快捷鍵 {shortcut}：{error}"))?;
+        }
     }
     Ok(())
 }
@@ -4265,6 +4366,7 @@ fn set_shortcut_settings(
         .unregister_all()
         .map_err(|e| format!("無法更新快捷鍵：{e}"))?;
     switch_tabs_gesture::cancel_all(&app);
+    tab_combo_gesture::cancel_all(&app);
     keyboard.reset();
     if let Err(error) = register_keyboard_shortcuts(&app, &settings, tracker, &keyboard) {
         let _ = manager.unregister_all();
@@ -4360,6 +4462,7 @@ fn main() {
 
             app.manage(TabState::new());
             app.manage(switch_tabs_gesture::State::default());
+            app.manage(tab_combo_gesture::State::default());
             app.manage(microphone_inventory::InventoryBridge::new());
             app.manage(microphone_inventory::MicrophoneRouting::new());
 
@@ -4428,27 +4531,14 @@ fn main() {
             layout_webviews(&window).map_err(|error| tauri::Error::AssetNotFound(error))?;
 
             let window_for_events = window.clone();
-            let tracker_for_events = Arc::clone(&ptt_tracker);
             let app_handle_for_events = app.handle().clone();
             let quitting_for_close = Arc::clone(&quitting);
             window.on_window_event(move |event| match event {
                 WindowEvent::CloseRequested { api, .. } => {
                     if !quitting_for_close.load(Ordering::SeqCst) {
                         api.prevent_close();
-                        app_handle_for_events
-                            .state::<TrayVisibilityState>()
-                            .tray_hidden
-                            .store(true, Ordering::SeqCst);
-                        // Foreground Submit events deferred during Finish must not become switch presses.
-                        tracker_for_events.clear_deferred_submits();
-                        background_project_switcher::dismiss(&app_handle_for_events);
-
-                        if let Err(error) = window_for_events.hide() {
-                            eprintln!("[gpt-wrapper] failed to hide main window: {error:?}");
-                        }
-
-                        if let Err(error) = ensure_standby_ptt_tab(&app_handle_for_events) {
-                            eprintln!("[gpt-wrapper] failed to prepare standby PTT tab: {error}");
+                        if let Err(error) = hide_main_to_tray(&app_handle_for_events) {
+                            eprintln!("[gpt-wrapper] failed to hide to tray: {error}");
                         }
                     }
                 }
@@ -5222,6 +5312,60 @@ mod provider_tab_tests {
         tabs.commit_provider_switch(provider, plan.target_tab);
         tabs.end_provider_switch();
         plan.target_tab
+    }
+
+    #[test]
+    fn desktop_close_selects_current_visible_tab_and_excludes_standby() {
+        let (mut tabs, gs, cs) = mixed(2, 1);
+        tabs.update_status(gs[0], TabStatus::Working);
+        tabs.set_active(Some(gs[0]));
+        assert_eq!(tabs.desktop_close_target().unwrap(), Some(gs[0]));
+        tabs.set_active(Some(gs[1])); // selection is taken at action time
+        assert_eq!(tabs.desktop_close_target().unwrap(), Some(gs[1]));
+        tabs.standby_ptt_tab_id = Some(gs[1]);
+        assert_eq!(tabs.desktop_close_target().unwrap(), None);
+        tabs.active_tab_id = Some(cs[0]);
+        assert_eq!(tabs.desktop_close_target().unwrap(), None);
+        tabs.active_tab_id = None;
+        assert_eq!(tabs.desktop_close_target().unwrap(), None);
+        tabs.provider_switch_in_progress = true;
+        assert!(tabs.desktop_close_target().is_err());
+    }
+    #[test]
+    fn desktop_shortcut_repeats_release_and_ineligible_press_are_latched() {
+        let mut held = HashSet::new();
+        assert!(desktop_shortcut_press(&mut held, 1, ShortcutState::Pressed));
+        for _ in 0..20 {
+            assert!(!desktop_shortcut_press(
+                &mut held,
+                1,
+                ShortcutState::Pressed
+            ));
+        }
+        assert!(!desktop_shortcut_press(
+            &mut held,
+            1,
+            ShortcutState::Released
+        ));
+        assert!(!desktop_shortcut_press(
+            &mut held,
+            1,
+            ShortcutState::Released
+        ));
+        // The caller also latches a press while Settings/tray/PTT makes its action ineligible.
+        assert!(desktop_shortcut_press(&mut held, 1, ShortcutState::Pressed));
+        assert!(!desktop_shortcut_press(
+            &mut held,
+            1,
+            ShortcutState::Pressed
+        ));
+        assert!(desktop_shortcut_press(&mut held, 2, ShortcutState::Pressed));
+        assert!(!desktop_shortcut_press(
+            &mut held,
+            1,
+            ShortcutState::Released
+        ));
+        assert!(desktop_shortcut_press(&mut held, 1, ShortcutState::Pressed));
     }
 
     #[test]

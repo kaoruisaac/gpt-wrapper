@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, path::PathBuf, str::FromStr, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::PathBuf,
+    str::FromStr,
+    sync::Mutex,
+};
 use tauri_plugin_global_shortcut::{Modifiers, Shortcut};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -9,6 +15,10 @@ pub struct ShortcutSettings {
     pub submit: Vec<String>,
     #[serde(default = "default_switch_tabs_bindings")]
     pub switch_tabs: Vec<String>,
+    #[serde(default = "default_close_tab_bindings")]
+    pub close_tab: Vec<String>,
+    #[serde(default = "default_hide_to_tray_bindings")]
+    pub hide_to_tray: Vec<String>,
 }
 
 // Windows defaults (unchanged contract).
@@ -41,12 +51,21 @@ fn default_switch_tabs_bindings() -> Vec<String> {
     strings(PLATFORM_SWITCH_TABS)
 }
 
+fn default_close_tab_bindings() -> Vec<String> {
+    vec!["Ctrl+Minus".into()]
+}
+fn default_hide_to_tray_bindings() -> Vec<String> {
+    vec!["Ctrl+Shift+Minus".into()]
+}
+
 impl Default for ShortcutSettings {
     fn default() -> Self {
         Self {
             ptt: strings(PLATFORM_PTT),
             submit: strings(PLATFORM_SUBMIT),
             switch_tabs: default_switch_tabs_bindings(),
+            close_tab: default_close_tab_bindings(),
+            hide_to_tray: default_hide_to_tray_bindings(),
         }
     }
 }
@@ -144,15 +163,40 @@ fn migrate_windows_defaults(_settings: &mut ShortcutSettings) -> bool {
 // Restrict modifiers to the four supported combinations and reject duplicate OS hotkey IDs.
 pub fn parse_and_validate(
     settings: &ShortcutSettings,
-) -> Result<(Vec<Shortcut>, Vec<Shortcut>, Vec<Shortcut>), String> {
-    if settings.ptt.is_empty() || settings.submit.is_empty() || settings.switch_tabs.is_empty() {
-        return Err("PTT、Explicit Submit 與 Switch Tabs 必須各保留至少一組快捷鍵。".into());
+) -> Result<
+    (
+        Vec<Shortcut>,
+        Vec<Shortcut>,
+        Vec<Shortcut>,
+        Vec<Shortcut>,
+        Vec<Shortcut>,
+    ),
+    String,
+> {
+    let defaults = ShortcutSettings::default();
+    let lists = [
+        &settings.ptt,
+        &settings.submit,
+        &settings.switch_tabs,
+        &settings.close_tab,
+        &settings.hide_to_tray,
+    ];
+    let default_lists = [
+        &defaults.ptt,
+        &defaults.submit,
+        &defaults.switch_tabs,
+        &defaults.close_tab,
+        &defaults.hide_to_tray,
+    ];
+    if lists.iter().any(|v| v.is_empty()) {
+        return Err("每個動作必須保留至少一組快捷鍵。".into());
     }
-    if settings.ptt.len() > 16 || settings.submit.len() > 16 || settings.switch_tabs.len() > 16 {
+    if lists.iter().any(|v| v.len() > 16) {
         return Err("每個動作最多可設定 16 組快捷鍵。".into());
     }
     let mut ids = HashSet::new();
     let mut parse = |values: &[String]| -> Result<Vec<Shortcut>, String> {
+        ids.clear();
         values
             .iter()
             .map(|value| {
@@ -180,10 +224,41 @@ pub fn parse_and_validate(
             })
             .collect()
     };
-    let ptt = parse(&settings.ptt)?;
-    let submit = parse(&settings.submit)?;
-    let switch_tabs = parse(&settings.switch_tabs)?;
-    Ok((ptt, submit, switch_tabs))
+    let mut parsed = Vec::new();
+    for list in lists {
+        parsed.push(parse(list)?);
+    }
+    // A binding is custom when it is not one of this action's platform defaults.
+    // Keep all settings intact; register each OS ID exactly once, custom first.
+    let mut winners: HashMap<u32, (usize, bool)> = HashMap::new();
+    for (action, bindings) in parsed.iter().enumerate() {
+        let default_ids: HashSet<_> = default_lists[action]
+            .iter()
+            .map(|s| Shortcut::from_str(s).unwrap().id())
+            .collect();
+        for binding in bindings {
+            let custom = !default_ids.contains(&binding.id());
+            match winners.get(&binding.id()).copied() {
+                Some((_, true)) if custom => return Err("自訂快捷鍵重複設定。".into()),
+                Some((_, true)) => {}
+                Some(_) if !custom => return Err("預設快捷鍵重複設定。".into()),
+                _ => {
+                    winners.insert(binding.id(), (action, custom));
+                }
+            }
+        }
+    }
+    for (action, bindings) in parsed.iter_mut().enumerate() {
+        bindings.retain(|b| winners[&b.id()].0 == action);
+    }
+    let mut it = parsed.into_iter();
+    Ok((
+        it.next().unwrap(),
+        it.next().unwrap(),
+        it.next().unwrap(),
+        it.next().unwrap(),
+        it.next().unwrap(),
+    ))
 }
 
 pub struct ShortcutSettingsState {
@@ -275,6 +350,7 @@ mod tests {
             ptt: vec!["Ctrl+Shift+KeyK".into(), "Alt+F8".into()],
             submit: vec!["Ctrl+Alt+KeyQ".into(), "Ctrl+NumpadDecimal".into()],
             switch_tabs: vec!["Ctrl+Shift+Equal".into()],
+            ..ShortcutSettings::default()
         };
         assert_eq!(parse_and_validate(&custom).unwrap().1.len(), 2);
         assert_eq!(
@@ -291,7 +367,8 @@ mod tests {
         let mut value = ShortcutSettings::default();
         let ptt = value.ptt[0].clone();
         value.submit.push(ptt.clone());
-        assert!(parse_and_validate(&value).is_err());
+        let parsed = parse_and_validate(&value).unwrap();
+        assert_eq!(parsed.0.len(), 1);
         value.submit = vec!["Ctrl+Alt+Shift+KeyA".into()];
         assert!(parse_and_validate(&value).is_err());
         value.submit = vec!["Shift+KeyA".into()];
@@ -300,7 +377,7 @@ mod tests {
         assert!(parse_and_validate(&value).is_err());
         let mut value = ShortcutSettings::default();
         value.switch_tabs.push(ptt);
-        assert!(parse_and_validate(&value).is_err());
+        assert_eq!(parse_and_validate(&value).unwrap().0.len(), 1);
         value.switch_tabs.clear();
         assert!(parse_and_validate(&value).is_err());
     }
@@ -321,10 +398,19 @@ mod tests {
     #[test]
     fn macos_defaults_use_control_command_and_are_valid() {
         let defaults = ShortcutSettings::default();
-        assert_eq!(defaults.ptt, ["Ctrl+Command+Digit0", "Ctrl+Command+Numpad0"]);
-        assert_eq!(defaults.submit, ["Ctrl+Command+Period", "Ctrl+Command+NumpadDecimal"]);
-        assert_eq!(defaults.switch_tabs, ["Ctrl+Command+Equal", "Ctrl+Command+NumpadAdd"]);
-        let (ptt, _, _) = parse_and_validate(&defaults).unwrap();
+        assert_eq!(
+            defaults.ptt,
+            ["Ctrl+Command+Digit0", "Ctrl+Command+Numpad0"]
+        );
+        assert_eq!(
+            defaults.submit,
+            ["Ctrl+Command+Period", "Ctrl+Command+NumpadDecimal"]
+        );
+        assert_eq!(
+            defaults.switch_tabs,
+            ["Ctrl+Command+Equal", "Ctrl+Command+NumpadAdd"]
+        );
+        let (ptt, _, _, _, _) = parse_and_validate(&defaults).unwrap();
         assert!(ptt[0].mods.contains(Modifiers::SUPER | Modifiers::CONTROL));
     }
 
@@ -382,6 +468,37 @@ mod tests {
     }
 
     #[test]
+    fn custom_bindings_override_defaults_without_mutating_settings() {
+        let mut value = ShortcutSettings::default();
+        value.ptt = vec!["Ctrl+Minus".into()];
+        let parsed = parse_and_validate(&value).unwrap();
+        assert_eq!(parsed.0.len(), 1);
+        assert!(parsed.3.is_empty());
+        assert_eq!(value.close_tab, ["Ctrl+Minus"]);
+        // Reverse action order: a custom binding on the new action overrides an old default.
+        value.hide_to_tray = vec![value.submit[0].clone()];
+        let parsed = parse_and_validate(&value).unwrap();
+        assert_eq!(parsed.1.len(), 1);
+        assert_eq!(parsed.4.len(), 1);
+        value.submit = vec!["Alt+KeyM".into()];
+        value.hide_to_tray = vec!["Alt+KeyM".into()];
+        assert!(parse_and_validate(&value).is_err());
+    }
+    #[test]
+    fn legacy_file_keeps_custom_binding_that_occupies_new_default() {
+        let dir = std::env::temp_dir().join(format!("gpt-shortcuts-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shortcut-settings.json");
+        fs::write(&path, r#"{"ptt":["Ctrl+Minus"],"submit":["Alt+KeyM"]}"#).unwrap();
+        let restored = ShortcutSettingsState::load(path).get().unwrap();
+        assert_eq!(restored.ptt, ["Ctrl+Minus"]);
+        assert_eq!(restored.close_tab, ["Ctrl+Minus"]);
+        assert_eq!(restored.hide_to_tray, ["Ctrl+Shift+Minus"]);
+        assert!(parse_and_validate(&restored).unwrap().3.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn reload_saved_settings() {
         let dir = std::env::temp_dir().join(format!("gpt-shortcuts-{}", uuid::Uuid::new_v4()));
         let path = dir.join("shortcut-settings.json");
@@ -390,6 +507,7 @@ mod tests {
             ptt: vec!["Ctrl+Shift+KeyK".into()],
             submit: vec!["Alt+KeyM".into()],
             switch_tabs: vec!["Ctrl+NumpadAdd".into()],
+            ..ShortcutSettings::default()
         };
         state.save(custom.clone()).unwrap();
         assert_eq!(ShortcutSettingsState::load(path).get().unwrap(), custom);

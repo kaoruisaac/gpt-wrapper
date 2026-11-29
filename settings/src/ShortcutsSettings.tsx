@@ -1,20 +1,23 @@
 import { createSignal, onCleanup, onMount, For, Show } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 
-type Action = "ptt" | "submit" | "switchTabs";
-type Settings = { ptt: string[]; submit: string[]; switchTabs: string[] };
+import { bindingConflict, overriddenBy, type Action, type Settings } from "./shortcutBindings";
 type PlatformInfo = { os: "windows" | "macos"; devicesSupported: boolean; primaryModifier: string };
 // Windows defaults; the host replaces them with its own OS defaults on load.
 const WINDOWS_DEFAULTS: Settings = {
   ptt: ["Ctrl+Digit0", "Ctrl+Numpad0"],
   submit: ["Ctrl+Period", "Ctrl+NumpadDecimal"],
   switchTabs: ["Ctrl+Shift+Equal", "Ctrl+NumpadAdd"],
+  closeTab: ["Ctrl+Minus"],
+  hideToTray: ["Ctrl+Shift+Minus"],
 };
+const ACTION_TITLES: Record<Action, string> = { ptt: "PTT 聽寫", submit: "Explicit Submit", switchTabs: "Switch Tabs", closeTab: "Close Tab", hideToTray: "Hide to Tray" };
 const MAC_MODIFIER_LABELS: Record<string, string> = {
   Ctrl: "⌃ Control", Alt: "⌥ Option", Shift: "⇧ Shift", Command: "⌘ Command",
 };
 const clone = (value: Settings): Settings => ({
   ptt: [...value.ptt], submit: [...value.submit], switchTabs: [...value.switchTabs],
+  closeTab: [...value.closeTab], hideToTray: [...value.hideToTray],
 });
 const labels: Record<string, string> = {
   Period: ".", Comma: ",", Slash: "/", Backslash: "Backslash", Semicolon: ";",
@@ -118,9 +121,12 @@ export default function ShortcutsSettings() {
     }
     if (!supported(event.code)) { setCaptureError("此按鍵不支援全域快捷鍵註冊。"); return; }
     const binding = mod + "+" + event.code;
-    const duplicate = (["ptt", "submit", "switchTabs"] as Action[]).some(action =>
-      settings()[action].some((item, index) => item === binding && (action !== current.action || index !== current.index)));
-    if (duplicate) { setCaptureError("這組快捷鍵已被使用：" + format(binding).join(" + ")); return; }
+    const proposed = clone(settings());
+    if (current.index === null) proposed[current.action].push(binding);
+    else proposed[current.action][current.index] = binding;
+    if (bindingConflict(proposed, defaults())) {
+      setCaptureError("自訂快捷鍵不能重複指派：" + format(binding).join(" + ")); return;
+    }
     if (current.index === null && settings()[current.action].length >= 16) {
       setCaptureError("每個動作最多可設定 16 組快捷鍵。"); return;
     }
@@ -161,7 +167,9 @@ export default function ShortcutsSettings() {
       <For each={[
         { id: "ptt" as Action, title: "PTT 聽寫", desc: "按住開始聽寫，放開結束；是否自動送出由 General 控制。" },
         { id: "submit" as Action, title: "Explicit Submit", desc: "前景送出訊息；隱藏至系統匣時切換預設專案。" },
-        { id: "switchTabs" as Action, title: "Switch Tabs", desc: "依目前分頁排列切換下一個 Tab，最後一個會回到第一個。" },
+        { id: "switchTabs" as Action, title: "Switch Tabs", desc: "短按切換下一個 Tab；長按 400ms 建立 Tab。" },
+        { id: "closeTab" as Action, title: "Close Tab", desc: "關閉目前平台正在顯示的 Tab。" },
+        { id: "hideToTray" as Action, title: "Hide to Tray", desc: "隱藏 App 至系統匣，保留 Tab 與生成中的回覆。" },
       ]}>
         {action => (
           <section class="shortcut-action">
@@ -173,6 +181,9 @@ export default function ShortcutsSettings() {
                     <div class="shortcut-key-combo"><For each={format(binding)}>{(segment, i) =>
                       <><Show when={i() > 0}><span class="shortcut-plus">+</span></Show><kbd>{segment}</kbd></>
                     }</For></div>
+                    <Show when={overriddenBy(settings(), defaults(), action.id, binding)}>{owner =>
+                      <span class="shortcut-note" role="status">被 {ACTION_TITLES[owner()]} 的自訂快捷鍵覆蓋</span>
+                    }</Show>
                     <div class="shortcut-buttons">
                       <button type="button" disabled={busy()} onClick={() => start(action.id, index())}>變更</button>
                       <button type="button" class="shortcut-remove" aria-label="移除快捷鍵" title="移除" disabled={busy() || settings()[action.id].length <= 1} onClick={() => remove(action.id, index())}>×</button>
@@ -185,7 +196,7 @@ export default function ShortcutsSettings() {
           </section>
         )}
       </For>
-      <p class="shortcut-note">同一組快捷鍵不能重複指派。若{platform().os === "macos" ? " macOS 系統" : " Windows"}或其他程式已佔用組合，儲存時會顯示錯誤並還原先前的設定。</p>
+      <p class="shortcut-note">自訂快捷鍵優先於其他動作的預設快捷鍵；被覆蓋的預設值仍保留，但不觸發。自訂快捷鍵之間不能重複指派。關閉與隱藏在 App 已位於系統匣時無動作。若{platform().os === "macos" ? " macOS 系統" : " Windows"}或其他程式已佔用組合，儲存時會顯示錯誤並還原先前的設定。</p>
       <div class="shortcut-footer">
         <button class="shortcut-reset" type="button" disabled={busy()} onClick={reset}>恢復預設</button>
         <div class="shortcut-footer-actions"><span>{changed() ? "尚未儲存" : "目前設定已同步"}</span><button class="shortcut-save" type="button" disabled={busy() || !changed()} onClick={() => void save()}>儲存變更</button></div>

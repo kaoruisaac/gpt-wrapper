@@ -123,6 +123,19 @@ fn eligible(app: &AppHandle, source: &Source, valid: Option<&Validator>) -> bool
         Source::Device { .. } => valid.is_some_and(|v| v()),
     }
 }
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn perform_device(app: &AppHandle, create: bool) {
+    if !app.state::<crate::PttState>().0.is_held() {
+        perform(
+            app,
+            if create {
+                Action::Create
+            } else {
+                Action::Cycle
+            },
+        );
+    }
+}
 fn perform(app: &AppHandle, action: Action) {
     let result = match action {
         Action::Cycle => crate::cycle_tab_internal(app),

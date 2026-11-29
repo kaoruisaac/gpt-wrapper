@@ -33,9 +33,12 @@ uint16_t hostPort=3335;
 uint32_t ownerSession=0,identifyAt=0,startedAt=0,lastBeacon=0,lastOnline=0,lastState=0,seq=0,lastAck=0,lastG=0,hseq=0,comboAt=0,stopAt=0,rebootAt=0,lastWifiRetry=0,retryMs=5000;
 bool identified=false,sawReleased=false,sawPressed=false,authenticated=false,versionOK=false,bleOn=true,udpOn=false,finalizedThisBoot=false,fatal=false;
 bool rawPtt=false,rawSubmit=false,ptt=false,submit=false,comboLatched=false;
-uint32_t debounceAt=0,hostRetryAt=0,hostRetryMs=5000;
-bool rawSwitchTab=false,switchTabPressed=false,switchTabArmed=false,switchTabActive=false;
-uint32_t switchTabDebounceAt=0;
+uint32_t hostRetryAt=0,hostRetryMs=5000;
+bool switchTabPressed=false;
+#include "tab_buttons.h"
+RawButtons rawButtons;
+ButtonDebounce pttDebounce, submitDebounce, switchDebounce;
+bool rawHost=false;
 struct NetEvent {int id;int reason;};
 QueueHandle_t wifiEvents;
 volatile bool wifiEventOverflow=false;
@@ -71,7 +74,7 @@ bool cleanReset(){
 void revoke();
 #include "controls.h"
 #include "audio_session.h"
-void revoke(){bool hadSession=authenticated||hn.length();closeRuntime();authenticated=false;versionOK=false;hn="";dn=randomHex(8);seq=0;hseq=0;lastAck=0;lastG=0;if(hadSession){hostRetryAt=millis()+hostRetryMs;hostRetryMs=min((uint32_t)30000,hostRetryMs+5000);}publishAudio();}
+void revoke(){rawHost=false;bool hadSession=authenticated||hn.length();closeRuntime();authenticated=false;versionOK=false;hn="";dn=randomHex(8);seq=0;hseq=0;lastAck=0;lastG=0;if(hadSession){hostRetryAt=millis()+hostRetryMs;hostRetryMs=min((uint32_t)30000,hostRetryMs+5000);}publishAudio();}
 void physicalReset(){
   revoke();stage="resetting";
   if(!resetMarker(true)||!cleanReset()){fatal=true;error("HostError","reset","persist_failed");return;}
@@ -107,8 +110,8 @@ esp_err_t setupEndpoint(uint32_t session,const uint8_t *in,ssize_t len,uint8_t *
   bool matchTx=record.tx[0]?tx&&String(tx)==record.tx:(!tx);
   if(!fatal&&String(op)=="HELLO"&&only(a,"")){
     // HELLO never enrolls an already paired device or grants runtime permission.
-    result="OK";cJSON_AddNumberToObject(data,"appProtocol",1);cJSON_AddStringToObject(data,"audio","P8AU/1");cJSON_AddStringToObject(data,"device",device.c_str());cJSON_AddStringToObject(data,"firmwareVersion","0.5.1");
-    cJSON *caps=cJSON_AddArrayToObject(data,"capabilities");for(const char *c:{"identify1","commit1","combo1","gate1","switchTab1"})cJSON_AddItemToArray(caps,cJSON_CreateString(c));
+    result="OK";cJSON_AddNumberToObject(data,"appProtocol",1);cJSON_AddStringToObject(data,"audio","P8AU/1");cJSON_AddStringToObject(data,"device",device.c_str());cJSON_AddStringToObject(data,"firmwareVersion","0.7.0");
+    cJSON *caps=cJSON_AddArrayToObject(data,"capabilities");for(const char *c:{"identify1","commit1","combo1","gate1","switchTab1","buttonEdges1"})cJSON_AddItemToArray(caps,cJSON_CreateString(c));
   }else if(!fatal&&matchTx&&String(op)=="IDENTIFY"&&only(a,"")&&record.state==EMPTY){
     ownerSession=session;identified=false;sawReleased=false;sawPressed=false;identifyAt=millis();stage="identify";result="OK";
   }else if(!fatal&&String(op)=="STATUS"&&only(a,"")&&matchTx){result="OK";
@@ -139,7 +142,9 @@ esp_err_t setupEndpoint(uint32_t session,const uint8_t *in,ssize_t len,uint8_t *
 }
 void updateButtons(){
   uint32_t now=millis();bool p=digitalRead(PTT)==LOW,s=digitalRead(SUBMIT)==LOW;
-  bool oldP=ptt,oldS=submit;
+  bool w=digitalRead(SWITCH_TAB)==LOW;
+  switchTabPressed=switchDebounce.sample(now,w);
+  bool oldP=ptt;
   // Raw chord closes worker gate before debounce and independently of Host.
   if(p&&s){
     permitted=false;
@@ -150,8 +155,9 @@ void updateButtons(){
     }
   }else comboAt=0;
   if(!p||s)permitted=false;
-  if(p!=rawPtt||s!=rawSubmit){rawPtt=p;rawSubmit=s;debounceAt=now;}
-  if(now-debounceAt<25)return;ptt=p;submit=s;
+  rawPtt=p;rawSubmit=s;
+  ptt=pttDebounce.sample(now,p);submit=submitDebounce.sample(now,s);
+  p=ptt;s=submit;
   if(stage=="identify"){
     if(now-identifyAt>=30000){identified=false;error("E07","identify","timeout");}
     else if(!p&&!s&&!sawPressed)sawReleased=true;
@@ -171,50 +177,22 @@ void updateButtons(){
     }else if(p&&!oldP&&!s&&runtimeArmed){
       if(dictationReady&&now-lastG<1200){controlMode="TALK";controlEvent("DOWN");}
       else runtimeArmed=false;
-    }else if(s&&!oldS&&!p&&submitArmed&&submitReady&&!comboLatched){
-      // A fresh independent press is legal after a completed chord. No held Submit.
-      controlMode="IDLE";suppressSend=false;comboSeq=0;controlEvent("SUBMIT");submitArmed=false;
     }
     if(!p&&!s){runtimeArmed=true;submitArmed=true;}
   }
   if(!p&&!s)comboLatched=false;
-}
+  const bool ready=!fatal&&!rebootAt&&active&&udpOn&&WiFi.status()==WL_CONNECTED&&rawHost;
+  if(ready){
+    // Bit 3 reports safety inhibition, including raw PTT before debounce.
+    const bool inhibited=rawPtt||comboLatched||controlMode=="RESETTING"||
+      !submitReady||!lastG||now-lastG>=1200;
+    uint8_t mask=(ptt?1:0)|(submit?2:0)|(switchTabPressed?4:0)|(inhibited?8:0);
+    rawButtons.sample(now,mask,[](bool edge,uint32_t water,uint32_t time,uint8_t state){
+      String action=String(edge?"BUTTON_EDGE:":"BUTTON_STATE:")+String(water)+":"+String(time)+":"+String(state);
+      controlEvent(action.c_str());
+    });
+  }
 
-void updateSwitchTab(){
-  const uint32_t now=millis();
-  const bool pressed=digitalRead(SWITCH_TAB)==LOW;
-  if(pressed!=rawSwitchTab){
-    rawSwitchTab=pressed;
-    switchTabDebounceAt=now;
-  }
-  const bool ready=!fatal&&!rebootAt&&authenticated&&versionOK&&record.state==PAIRED&&!bleOn&&
-    udpOn&&WiFi.status()==WL_CONNECTED&&submitReady&&lastG&&now-lastG<1200;
-  const bool idle=!ptt&&!submit&&!rawPtt&&!rawSubmit&&!comboLatched&&
-    digitalRead(PTT)==HIGH&&digitalRead(SUBMIT)==HIGH&&
-    (controlMode=="IDLE"||controlMode=="FINISH_NO_SEND");
-  // Invalidation cancels the gesture; the Host alone classifies press duration.
-  if(!ready||(pressed&&!idle)){
-    if(switchTabActive&&authenticated&&versionOK)controlEvent("SWITCH_CANCEL");
-    switchTabActive=false;switchTabArmed=false;
-  }
-  if(now-switchTabDebounceAt<25)return;
-  const bool pressEdge=pressed&&!switchTabPressed;
-  const bool releaseEdge=!pressed&&switchTabPressed;
-  switchTabPressed=pressed;
-  if(!pressed){
-    if(releaseEdge&&switchTabActive){
-      if(ready&&idle)controlEvent("SWITCH_UP");
-      else if(authenticated&&versionOK)controlEvent("SWITCH_CANCEL");
-      switchTabActive=false;
-    }
-    switchTabArmed=ready&&idle;
-    return;
-  }
-  if(pressEdge){
-    const bool accepted=switchTabArmed&&ready&&idle;
-    switchTabArmed=false;
-    if(accepted){switchTabActive=true;controlEvent("SWITCH_DOWN");}
-  }
 }
 
 void updateWifi(){
@@ -251,13 +229,14 @@ void updateNetwork(){
     if(f[0]=="P6"&&f[1]=="A"&&count==6&&!authenticated){authenticated=true;lastAck=now;hostRetryMs=5000;hostRetryAt=0;}
     if(!authenticated)continue;
     if(f[0]=="X1"&&f[1]=="R"&&count==12&&f[5]==record.tx&&f[6]=="1"&&f[7]=="1"&&f[8]=="3335"&&f[9]=="3333"&&f[10]==phase()){versionOK=true;}
+    if(f[0]=="X1"&&f[1]=="U"&&count==7&&versionOK&&f[5]=="buttonEdges1")rawHost=true;
     if(f[0]=="X1"&&f[1]=="A"&&count==15){controlAck(packet.substring(0,cut),now);}
     if(f[0]=="X1"&&f[1]=="G"&&count==13&&versionOK){
       controlPermission(f,packet,cut,now);
     }
   }
   if(!authenticated)return;
-  if(now-lastOnline>=400){lastOnline=now;send(sign("P6|O|"+device+"|"+dn+"|"+hn+"|"+(bleOn?"B":"W")),hostIP,hostPort);send(sign("X1|V|"+device+"|"+dn+"|"+hn+"|"+record.tx+"|1|1|3335|3333|"+phase()),hostIP,hostPort);}
+  if(now-lastOnline>=400){lastOnline=now;send(sign("P6|O|"+device+"|"+dn+"|"+hn+"|"+(bleOn?"B":"W")),hostIP,hostPort);send(sign("X1|V|"+device+"|"+dn+"|"+hn+"|"+record.tx+"|1|1|3335|3333|"+phase()),hostIP,hostPort);if(versionOK&&!rawHost)send(sign("X1|T|"+device+"|"+dn+"|"+hn+"|buttonEdges1"),hostIP,hostPort);}
   if(!versionOK)return;
   controlTick(now);
 }
@@ -291,7 +270,7 @@ void setup(){
     Serial.printf("[BLE] %s\n",name.c_str());
   }
   startAudio();
-  Serial.printf("[BOOT] GPTW 0.5.1 %s (%s)\n",device.c_str(),bleOn?"BLE":"WIFI_ONLY");
+  Serial.printf("[BOOT] GPTW 0.7.0 %s (%s)\n",device.c_str(),bleOn?"BLE":"WIFI_ONLY");
 }
 void loop(){
   if(!mutex){delay(1000);return;}
@@ -299,7 +278,6 @@ void loop(){
   {
     Guard guard;
     updateButtons();if(!fatal){updateWifi();updateNetwork();}
-    updateSwitchTab();
     AudioMetrics metrics;portENTER_CRITICAL(&audioMux);metrics=audioMetrics;portEXIT_CRITICAL(&audioMux);
     if(metrics.exhausted){revoke();portENTER_CRITICAL(&audioMux);audioMetrics.exhausted=false;portEXIT_CRITICAL(&audioMux);}
     publishAudio();

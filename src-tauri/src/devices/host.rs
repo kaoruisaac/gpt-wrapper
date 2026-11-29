@@ -54,6 +54,9 @@ struct Peer {
     controls: Controls,
     // Dropping the peer or revoking Wi-Fi-only control invalidates queued UI work.
     switch_tab_session: Option<Arc<()>>,
+    raw_capable: bool,
+    raw_barrier: u32,
+    raw: crate::raw_buttons::Stream,
     codec: Option<Codec>,
     invalid_frames: u64,
     bad_tags: u64,
@@ -76,6 +79,15 @@ impl Peer {
         selected: Option<&str>,
         audio_ready: bool,
     ) -> Vec<Kind> {
+        if self.raw_capable
+            && (frame.tab_transport()
+                || matches!(
+                    frame.action.as_str(),
+                    "SUBMIT" | "SUBMIT_PRESS" | "SUBMIT_TAP"
+                ))
+        {
+            return vec![];
+        }
         let allowed = runtime_allowed && unlocked && selected == Some(self.record.device.as_str());
         self.controls.apply(frame, allowed && audio_ready, allowed)
     }
@@ -100,6 +112,73 @@ impl SwitchTabDispatch {
                 record.state == PairState::Paired && record.pair_id == self.pair_id
             })
             && !h.runtime.live.as_ref().is_some_and(|live| live.held)
+    }
+
+    fn dispatch_raw(
+        self,
+        app: &AppHandle,
+        shared: &Arc<Mutex<HostState>>,
+        action: crate::raw_buttons::Action,
+        input: Input,
+    ) {
+        let shared = Arc::clone(shared);
+        let validator: crate::switch_tabs_gesture::Validator = Arc::new(move || {
+            shared.lock().is_ok_and(|h| {
+                self.allowed(
+                    &h,
+                    super::workstation::ready(),
+                    super::workstation::generation(),
+                )
+            })
+        });
+        if action == crate::raw_buttons::Action::Submit {
+            runtime::dispatch_guarded(app, input, Some(validator));
+            return;
+        }
+        let target = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if !validator() {
+                return;
+            }
+            use crate::raw_buttons::Action;
+            match action {
+                Action::Cycle | Action::Create => {
+                    crate::switch_tabs_gesture::perform_device(&target, action == Action::Create)
+                }
+                Action::Close | Action::Hide => {
+                    let desktop = if action == Action::Close {
+                        crate::DesktopAction::CloseTab
+                    } else {
+                        crate::DesktopAction::HideToTray
+                    };
+                    if let Err(error) = crate::perform_desktop_action(&target, desktop) {
+                        eprintln!("[gpt-wrapper] raw button action failed: {error}");
+                    }
+                }
+                Action::Submit => unreachable!(),
+            }
+        });
+    }
+
+    fn dispatch_tab(
+        self,
+        app: &AppHandle,
+        shared: &Arc<Mutex<HostState>>,
+        source: crate::tab_combo_gesture::Source,
+        edge: crate::tab_combo_gesture::Edge,
+        elapsed: u32,
+    ) {
+        let shared = Arc::clone(shared);
+        let validator: crate::switch_tabs_gesture::Validator = Arc::new(move || {
+            shared.lock().is_ok_and(|h| {
+                self.allowed(
+                    &h,
+                    super::workstation::ready(),
+                    super::workstation::generation(),
+                )
+            })
+        });
+        crate::tab_combo_gesture::input(app, source, edge, elapsed, validator);
     }
 
     fn dispatch(
@@ -260,6 +339,7 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
             }
             revoke_permissions(&control, &mut peers);
             crate::switch_tabs_gesture::cancel_device(app);
+            crate::tab_combo_gesture::cancel_all(app);
             let notify = super::workstation::generation() != os_generation
                 || (was_unlocked && !unlocked)
                 || (was_audio && !audio_ready)
@@ -274,6 +354,17 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
         was_unlocked = unlocked;
         was_audio = audio_ready;
         let records = shared.lock().map_err(|_| "host_lock")?.records.clone();
+        for peer in peers.values_mut() {
+            let generation = peer.raw.generation;
+            peer.raw.tick(Instant::now());
+            if generation != peer.raw.generation {
+                peer.switch_tab_session = None;
+            }
+            if peer.controls.expire_tab(Instant::now()) {
+                peer.switch_tab_session = None;
+                crate::tab_combo_gesture::cancel_all(app);
+            }
+        }
         let active_before = shared
             .lock()
             .map_err(|_| "host_lock")?
@@ -287,18 +378,20 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                 .get(id)
                 .is_some_and(|r| r.pair_id == p.record.pair_id && r.key == p.record.key);
             let keep = record_matches
+                && !p.raw.desynchronized
                 && p.last_state.elapsed() < Duration::from_secs(if p.authenticated { 2 } else { 3 })
                 && p.began.elapsed() < Duration::from_secs(86400);
             if !keep {
                 expired_switch_peer |= p.switch_tab_session.is_some();
-                eprintln!("[esp32-receiver] peer_expired record_changed={} authenticated={} control_age_ms={} session_age_ms={} seq={} invalid_frames={} bad_tags={}",
-                    !record_matches, p.authenticated, p.last_state.elapsed().as_millis(),
+                eprintln!("[esp32-receiver] peer_expired raw_desynchronized={} record_changed={} authenticated={} control_age_ms={} session_age_ms={} seq={} invalid_frames={} bad_tags={}",
+                    p.raw.desynchronized, !record_matches, p.authenticated, p.last_state.elapsed().as_millis(),
                     p.began.elapsed().as_millis(), p.seq, p.invalid_frames, p.bad_tags);
             }
             keep
         });
         if expired_switch_peer {
             crate::switch_tabs_gesture::cancel_device(app);
+            crate::tab_combo_gesture::cancel_all(app);
         }
         if active_before
             .as_ref()
@@ -355,6 +448,9 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                             began: Instant::now(),
                             controls: Controls::default(),
                             switch_tab_session: None,
+                            raw_capable: false,
+                            raw_barrier: 0,
+                            raw: crate::raw_buttons::Stream::default(),
                             codec: None,
                             invalid_frames: 0,
                             bad_tags: 0,
@@ -410,6 +506,8 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                     } else if fields[5] == "B" {
                         p.wifi_only = false;
                         p.switch_tab_session = None;
+                        p.raw.cancel();
+                        p.raw.desynchronized = p.raw_capable;
                         let mut h = shared.lock().map_err(|_| "host_lock")?;
                         if h.runtime
                             .live
@@ -438,6 +536,8 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                     {
                         p.phase.clear();
                         p.switch_tab_session = None;
+                        p.raw.cancel();
+                        p.raw.desynchronized = p.raw_capable;
                         let mut h = shared.lock().map_err(|_| "host_lock")?;
                         if h.runtime.selected.as_deref() == Some(&p.record.device) {
                             h.runtime.route_error=Some("E21: incompatible app/firmware protocol; update the incompatible endpoint".into());
@@ -459,6 +559,26 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                     let _ =
                         control.send_to(sign(&p.record.key, &echo.join("|")).as_bytes(), source);
                 }
+                // Capability proof is session-bound and authenticated. It grants no
+                // permission and cannot extend a control/audio lease. New firmware
+                // waits for this proof before emitting any Submit/Switch edges.
+                ("X1", "T", 6)
+                    if p.authenticated
+                        && !p.phase.is_empty()
+                        && matches!(fields[5], "submitSwitch1" | "buttonEdges1") =>
+                {
+                    if fields[5] == "buttonEdges1" && !p.raw_capable {
+                        p.raw_capable = true;
+                        p.controls.select_raw_buttons();
+                        p.switch_tab_session = None;
+                        crate::switch_tabs_gesture::cancel_device(app);
+                        crate::tab_combo_gesture::cancel_all(app);
+                    }
+                    let mut echo = fields.clone();
+                    echo[1] = "U";
+                    let _ =
+                        control.send_to(sign(&p.record.key, &echo.join("|")).as_bytes(), source);
+                }
                 ("X1", "E", 14) if p.authenticated && !p.phase.is_empty() => {
                     let Some(frame) = Frame::parse(&fields) else {
                         p.invalid_frames = p.invalid_frames.saturating_add(1);
@@ -468,21 +588,97 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                     if !runtime_allowed && !frame.idle_management() {
                         continue;
                     }
+                    if p.raw_capable
+                        && frame.raw_event().is_none()
+                        && (frame.tab_transport()
+                            || matches!(
+                                frame.action.as_str(),
+                                "SUBMIT" | "SUBMIT_PRESS" | "SUBMIT_TAP"
+                            ))
+                    {
+                        continue;
+                    }
                     let mut echo = fields.clone();
                     echo[1] = "A";
                     let _ =
                         control.send_to(sign(&p.record.key, &echo.join("|")).as_bytes(), source);
                     // Switch edges participate in replay but never extend audio
                     // state freshness or the PTT control lease.
-                    let switch_tab = matches!(
-                        frame.action.as_str(),
-                        "SWITCH_DOWN" | "SWITCH_UP" | "SWITCH_CANCEL" | "SWITCH_TAB"
-                    );
+                    let switch_tab = frame.tab_transport();
                     if !switch_tab && frame.seq > p.seq {
                         p.seq = frame.seq;
                         p.last_state = Instant::now();
                         if frame.mode == "RESETTING" {
                             p.switch_tab_session = None;
+                        }
+                    }
+                    if let Some(raw) = frame.raw_event() {
+                        if !p.raw_capable {
+                            continue;
+                        }
+                        if !p.controls.replay.accept(u64::from(frame.seq)) {
+                            continue;
+                        }
+                        let allowed = runtime_allowed
+                            && unlocked
+                            && frame.seq > p.raw_barrier
+                            && selected.as_deref() == Some(p.record.device.as_str());
+                        let generation = p.raw.generation;
+                        let actions = p.raw.input(raw, Instant::now(), allowed);
+                        if generation != p.raw.generation {
+                            p.switch_tab_session = None;
+                        }
+                        // Cancellation anywhere in a repaired batch invalidates its UI work.
+                        if generation == p.raw.generation {
+                            for action in actions {
+                                let session =
+                                    p.switch_tab_session.get_or_insert_with(|| Arc::new(()));
+                                SwitchTabDispatch {
+                                    device: p.record.device.clone(),
+                                    pair_id: p.record.pair_id.clone(),
+                                    session: Arc::downgrade(session),
+                                    revision,
+                                    os_generation,
+                                }
+                                .dispatch_raw(
+                                    app,
+                                    shared,
+                                    action,
+                                    Input {
+                                        identity: Identity {
+                                            device: p.record.device.clone(),
+                                            pair_id: p.record.pair_id.clone(),
+                                            dn: p.dn.clone(),
+                                            hn: p.hn.clone(),
+                                            press: frame.press,
+                                        },
+                                        seq: frame.seq,
+                                        segment: frame.segment,
+                                        kind: Kind::Submit,
+                                        suppress: false,
+                                    },
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    if p.raw_capable {
+                        if frame.seq > p.raw_barrier
+                            && (frame.ptt
+                                || matches!(frame.mode.as_str(), "TALK" | "COMBO" | "RESETTING"))
+                        {
+                            p.raw_barrier = frame.seq;
+                            p.raw.cancel();
+                            p.switch_tab_session = None;
+                        }
+                        // Raw sessions never enter either legacy gesture timer.
+                        if frame.tab_transport()
+                            || matches!(
+                                frame.action.as_str(),
+                                "SUBMIT" | "SUBMIT_PRESS" | "SUBMIT_TAP"
+                            )
+                        {
+                            continue;
                         }
                     }
                     let kinds = p.apply_controls(
@@ -500,6 +696,47 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                             .insert(p.record.device.clone(), (p.dn.clone(), p.hn.clone()));
                     }
                     for kind in kinds {
+                        if matches!(
+                            kind,
+                            Kind::TabDown | Kind::TabUp | Kind::TabHold | Kind::TabCancel
+                        ) {
+                            if kind == Kind::TabCancel {
+                                p.switch_tab_session = None;
+                                crate::tab_combo_gesture::cancel_all(app);
+                                continue;
+                            }
+                            let event = frame.tab_event().expect("validated tab event");
+                            if kind == Kind::TabDown {
+                                p.switch_tab_session.get_or_insert_with(|| Arc::new(()));
+                            }
+                            if let Some(session) = p.switch_tab_session.as_ref() {
+                                SwitchTabDispatch {
+                                    device: p.record.device.clone(),
+                                    pair_id: p.record.pair_id.clone(),
+                                    session: Arc::downgrade(session),
+                                    revision,
+                                    os_generation,
+                                }
+                                .dispatch_tab(
+                                    app,
+                                    shared,
+                                    crate::tab_combo_gesture::Source {
+                                        device: p.record.device.clone(),
+                                        dn: p.dn.clone(),
+                                        hn: p.hn.clone(),
+                                        gesture: event.gesture,
+                                    },
+                                    match kind {
+                                        Kind::TabDown => crate::tab_combo_gesture::Edge::Down,
+                                        Kind::TabUp => crate::tab_combo_gesture::Edge::Up,
+                                        _ => crate::tab_combo_gesture::Edge::Hold,
+                                    },
+                                    event.elapsed,
+                                );
+                            }
+                            continue;
+                        }
+
                         if kind == Kind::SwitchLegacy {
                             let session = p.switch_tab_session.get_or_insert_with(|| Arc::new(()));
                             let request = SwitchTabDispatch {
@@ -768,6 +1005,7 @@ fn revoke_permissions(socket: &UdpSocket, peers: &mut HashMap<String, Peer>) {
 
 fn cancel(shared: &Arc<Mutex<HostState>>, app: &AppHandle, notify: bool) {
     crate::switch_tabs_gesture::cancel_device(app);
+    crate::tab_combo_gesture::cancel_all(app);
     if let Ok(mut h) = shared.lock() {
         if notify {
             if let Some(live) = h.runtime.live.as_ref().filter(|l| l.held) {
@@ -832,6 +1070,9 @@ mod tests {
             began: now,
             controls: Controls::default(),
             switch_tab_session: None,
+            raw_capable: false,
+            raw_barrier: 0,
+            raw: crate::raw_buttons::Stream::default(),
             codec: None,
             invalid_frames: 0,
             bad_tags: 0,
@@ -882,6 +1123,52 @@ mod tests {
             peer.apply_controls(&release, true, true, Some(&device), false),
             vec![Kind::SwitchUp]
         );
+        let mut timed = Frame {
+            seq: release.seq + 1,
+            action: format!("TAB_DOWN:{}:0", release.seq + 1),
+            submit: true,
+            ..release.clone()
+        };
+        assert!(peer
+            .apply_controls(&timed, true, false, Some(&device), false)
+            .is_empty());
+        timed.seq += 1;
+        timed.action = format!("TAB_DOWN:{}:0", timed.seq);
+        assert!(peer
+            .apply_controls(&timed, true, true, Some("other"), false)
+            .is_empty());
+        timed.seq += 1;
+        timed.action = format!("TAB_DOWN:{}:0", timed.seq);
+        assert_eq!(
+            peer.apply_controls(&timed, true, true, Some(&device), false),
+            vec![Kind::TabDown]
+        );
+        let hold = Frame {
+            seq: timed.seq + 1,
+            action: format!("TAB_HOLD:{}:400", timed.seq),
+            ..timed
+        };
+        assert_eq!(
+            peer.apply_controls(&hold, true, false, Some(&device), false),
+            vec![Kind::TabCancel]
+        );
+        assert!(peer
+            .controls
+            .latest
+            .as_ref()
+            .is_some_and(|s| s.action == "STATE"));
+        peer.raw_capable = true;
+        for action in ["SUBMIT", "SWITCH_DOWN", "SWITCH_TAB", "TAB_DOWN:50:0"] {
+            let legacy = Frame {
+                seq: 50,
+                action: action.into(),
+                submit: action == "SUBMIT" || action.starts_with("TAB_"),
+                ..release.clone()
+            };
+            assert!(peer
+                .apply_controls(&legacy, true, true, Some(&device), true)
+                .is_empty());
+        }
         assert_eq!(peer.controls.latest.unwrap().action, "STATE");
     }
     #[test]
