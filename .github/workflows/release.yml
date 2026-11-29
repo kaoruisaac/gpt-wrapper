@@ -127,6 +127,10 @@ jobs:
         id: release
         run: |
           set -euo pipefail
+          if ! gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq .ref >/dev/null; then
+            echo "Tag $RELEASE_TAG does not exist on GitHub; refusing to create a release." >&2
+            exit 1
+          fi
           remote_commit="$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)"
           if [ "$remote_commit" != "$TAG_COMMIT" ]; then
             echo "Remote tag $RELEASE_TAG points at $remote_commit, expected $TAG_COMMIT." >&2
@@ -141,13 +145,16 @@ jobs:
           matches="$(find_releases)"
           count="$(printf '%s' "$matches" | grep -c . || true)"
           if [ "$count" -eq 0 ]; then
-            gh release create "$RELEASE_TAG" \
-              --draft \
-              --verify-tag \
-              --title "GPT Wrapper $RELEASE_TAG" \
-              --generate-notes >/dev/null
-            matches="$(find_releases)"
-            count="$(printf '%s' "$matches" | grep -c . || true)"
+            # Take the id from the create response: the release list can lag
+            # behind a just-created draft. The tag already exists (checked
+            # above), so this never creates or moves a tag.
+            matches="$(gh api -X POST "repos/$GH_REPO/releases" \
+              -f tag_name="$RELEASE_TAG" \
+              -f name="GPT Wrapper $RELEASE_TAG" \
+              -F draft=true \
+              -F generate_release_notes=true \
+              --jq '"\(.id) \(.draft)"')"
+            count=1
           fi
           if [ "$count" -ne 1 ]; then
             echo "Expected exactly one release for $RELEASE_TAG, found $count; resolve duplicates manually." >&2
