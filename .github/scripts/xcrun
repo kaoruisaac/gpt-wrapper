@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stapler retry shim: see scripts/release/macos-stapler.cjs.
+exec node "$GITHUB_WORKSPACE/scripts/release/macos-stapler.cjs" "$@"

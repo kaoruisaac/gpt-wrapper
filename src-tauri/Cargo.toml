@@ -1,6 +1,6 @@
 [package]
 name = "gpt-wrapper"
-version = "0.0.7"
+version = "0.0.8"
 description = "Tauri wrapper for push-to-talk ChatGPT Web dictation"
 edition = "2021"
 

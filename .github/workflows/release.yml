@@ -1,0 +1,646 @@
+name: Release
+
+# The only workflow that creates or publishes a GitHub Release.
+#
+#   prepare  -> validate the vX.Y.Z tag, version sync and Apple secret presence
+#   draft    -> create (or reuse) one draft Release for the tag
+#   windows  -> Windows x64 NSIS installer           (Actions artifact only)
+#   macos    -> Developer ID signed, notarized, stapled Apple Silicon DMG
+#                                                    (Actions artifact only)
+#   publish  -> only after both builds succeeded: attach exactly the verified
+#               assets to the draft, then publish it
+#
+# Any failure leaves the draft unpublished. Retry with "Re-run failed jobs", or
+# run this workflow manually with an existing tag; the exact tag commit is
+# always checked out, a published Release is never modified, and the tag is
+# never created or moved by this workflow.
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to (re)build and publish, e.g. v0.0.8'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  prepare:
+    name: Validate tag and versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - name: Check tag format
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$RELEASE_TAG" | grep -Eqx 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'; then
+            echo "Expected an existing release tag in vX.Y.Z format, got: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+      - name: Check out the exact tag commit
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Resolve tag commit
+        id: commit
+        run: |
+          set -euo pipefail
+          tag_commit="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+          head_commit="$(git rev-parse HEAD)"
+          if [ "$tag_commit" != "$head_commit" ]; then
+            echo "Checked-out commit $head_commit is not the commit of tag $RELEASE_TAG ($tag_commit)." >&2
+            exit 1
+          fi
+          echo "sha=$tag_commit" >> "$GITHUB_OUTPUT"
+          echo "Release $RELEASE_TAG -> $tag_commit"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Test release scripts
+        run: node --test tests/release-*.test.cjs
+
+      - name: Verify tag matches project versions
+        id: meta
+        run: |
+          set -euo pipefail
+          version="$(node scripts/release/release-metadata.cjs verify-tag "$RELEASE_TAG")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Check required Apple secrets are present
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_PRIVATE: ${{ secrets.APPLE_API_KEY_PRIVATE }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for secret_name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+            APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_PRIVATE; do
+            if [ -z "${!secret_name:-}" ]; then
+              echo "::error::Missing required secret: ${secret_name}"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ]
+
+  draft:
+    name: Create or reuse draft release
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.release.outputs.id }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG_COMMIT: ${{ needs.prepare.outputs.sha }}
+    steps:
+      - name: Create or reuse the draft
+        id: release
+        run: |
+          set -euo pipefail
+          remote_commit="$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)"
+          if [ "$remote_commit" != "$TAG_COMMIT" ]; then
+            echo "Remote tag $RELEASE_TAG points at $remote_commit, expected $TAG_COMMIT." >&2
+            exit 1
+          fi
+
+          find_releases() {
+            gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+              --jq '.[] | select(.tag_name == env.RELEASE_TAG) | "\(.id) \(.draft)"'
+          }
+
+          matches="$(find_releases)"
+          count="$(printf '%s' "$matches" | grep -c . || true)"
+          if [ "$count" -eq 0 ]; then
+            gh release create "$RELEASE_TAG" \
+              --draft \
+              --verify-tag \
+              --title "GPT Wrapper $RELEASE_TAG" \
+              --generate-notes >/dev/null
+            matches="$(find_releases)"
+            count="$(printf '%s' "$matches" | grep -c . || true)"
+          fi
+          if [ "$count" -ne 1 ]; then
+            echo "Expected exactly one release for $RELEASE_TAG, found $count; resolve duplicates manually." >&2
+            exit 1
+          fi
+          read -r release_id is_draft <<<"$matches"
+          if [ "$is_draft" != "true" ]; then
+            echo "Release $RELEASE_TAG is already published; refusing to modify it." >&2
+            exit 1
+          fi
+          echo "id=$release_id" >> "$GITHUB_OUTPUT"
+          echo "Using draft release $release_id for $RELEASE_TAG"
+
+  windows:
+    name: Build Windows x64 NSIS
+    needs: [prepare, draft]
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      TAG_COMMIT: ${{ needs.prepare.outputs.sha }}
+    steps:
+      - name: Check out the exact tag commit
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Confirm tag commit
+        run: |
+          $head = (git rev-parse HEAD).Trim()
+          if ($head -ne $env:TAG_COMMIT) { throw "Checked out $head, expected tag commit $env:TAG_COMMIT" }
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Prepare release bundle config
+        run: |
+          $releaseConfig = Join-Path $env:RUNNER_TEMP 'tauri-windows-release.json'
+          node scripts/release/tauri-release-config.cjs windows "$env:RELEASE_TAG" "$releaseConfig"
+          if ($LASTEXITCODE -ne 0) { throw 'Release config validation failed.' }
+          "RELEASE_CONFIG=$releaseConfig" >> $env:GITHUB_ENV
+
+      - name: Build Windows x64 NSIS installer
+        run: |
+          npm run tauri -- build --ci --target x86_64-pc-windows-msvc --bundles nsis --config "$env:RELEASE_CONFIG" -- --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Tauri build failed.' }
+
+      - name: Verify and stage installer
+        run: |
+          $installers = @(Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe' -File)
+          if ($installers.Count -ne 1) { throw "Expected exactly one NSIS installer, found $($installers.Count)." }
+          $installer = $installers[0]
+          $expectedName = "GPT Wrapper_$($env:RELEASE_VERSION)_x64-setup.exe"
+          if ($installer.Name -ne $expectedName) { throw "Unexpected installer name $($installer.Name), expected $expectedName." }
+          if ($installer.Length -le 0) { throw 'The NSIS installer is empty.' }
+          $staging = Join-Path $env:RUNNER_TEMP 'release-assets'
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          # Same asset name as earlier releases (GitHub replaced the space with a dot).
+          $asset = Join-Path $staging "GPT.Wrapper_$($env:RELEASE_VERSION)_x64-setup.exe"
+          Copy-Item -LiteralPath $installer.FullName -Destination $asset
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $asset).Hash.ToLowerInvariant()
+          "Windows installer: ``$(Split-Path -Leaf $asset)`` ($($installer.Length) bytes, SHA-256 ``$hash``)" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Keep installer as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpt-wrapper-${{ env.RELEASE_TAG }}-windows-x64-nsis
+          path: ${{ runner.temp }}/release-assets/*-setup.exe
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  macos:
+    name: Build, sign and notarize macOS ARM64
+    needs: [prepare, draft]
+    runs-on: macos-15
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      TAG_COMMIT: ${{ needs.prepare.outputs.sha }}
+      BUNDLE_DIR: src-tauri/target/aarch64-apple-darwin/release/bundle
+    steps:
+      - name: Check out the exact tag commit
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Confirm tag commit
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$TAG_COMMIT" ] || { echo "Checked-out commit is not $TAG_COMMIT" >&2; exit 1; }
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Unit tests (Node + Rust)
+        run: |
+          set -euo pipefail
+          npm run frontend:build
+          node --test src-tauri/tests/*.test.cjs tests/*.test.cjs
+          cargo test --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin --locked
+
+      - name: Prepare Apple signing and notarization credentials
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_PRIVATE: ${{ secrets.APPLE_API_KEY_PRIVATE }}
+        run: |
+          set -euo pipefail
+
+          missing=0
+          for secret_name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+            APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_PRIVATE; do
+            if [ -z "${!secret_name:-}" ]; then
+              echo "::error::Missing required secret: ${secret_name}"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ]
+
+          umask 077
+          credential_dir="$RUNNER_TEMP/apple-credentials"
+          keychain_state_dir="$RUNNER_TEMP/apple-keychain-state"
+          certificate_path="$credential_dir/developer-id.p12"
+          keychain_path="$RUNNER_TEMP/gpt-wrapper-signing.keychain-db"
+          api_key_path="$credential_dir/private_keys/AuthKey_${APPLE_API_KEY}.p8"
+          keychain_password="$(openssl rand -base64 32)"
+          mkdir -p "$credential_dir/private_keys" "$keychain_state_dir"
+
+          # Record the original keychain state and every cleanup target before
+          # any credential operation can fail.
+          security default-keychain -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' \
+            > "$keychain_state_dir/default"
+          security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' \
+            > "$keychain_state_dir/search-list"
+          {
+            echo "APPLE_CREDENTIAL_DIR=$credential_dir"
+            echo "APPLE_KEYCHAIN_STATE_DIR=$keychain_state_dir"
+            echo "APPLE_KEYCHAIN_PATH=$keychain_path"
+            echo "APPLE_API_KEY_PATH=$api_key_path"
+          } >> "$GITHUB_ENV"
+
+          printf '%s' "$APPLE_CERTIFICATE" | tr -d '\r\n' | /usr/bin/base64 -D > "$certificate_path"
+          [ -s "$certificate_path" ] || { echo "Decoded APPLE_CERTIFICATE is empty." >&2; exit 1; }
+
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+          security import "$certificate_path" \
+            -k "$keychain_path" \
+            -f pkcs12 \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain_path" >/dev/null
+
+          original_search=()
+          while IFS= read -r keychain; do
+            [ -n "$keychain" ] && original_search+=("$keychain")
+          done < "$keychain_state_dir/search-list"
+          security list-keychains -d user -s "$keychain_path" ${original_search[@]+"${original_search[@]}"}
+          security default-keychain -d user -s "$keychain_path"
+
+          identities="$(security find-identity -v -p codesigning "$keychain_path")"
+          if ! grep -Fq "$APPLE_SIGNING_IDENTITY" <<<"$identities"; then
+            echo "APPLE_SIGNING_IDENTITY was not found among the valid code-signing identities of APPLE_CERTIFICATE." >&2
+            exit 1
+          fi
+          if ! grep -Fq '"Developer ID Application: ' <<<"$identities"; then
+            echo "APPLE_CERTIFICATE does not contain a valid Developer ID Application identity." >&2
+            exit 1
+          fi
+
+          printf '%s\n' "$APPLE_API_KEY_PRIVATE" > "$api_key_path"
+          chmod 600 "$api_key_path"
+          if ! grep -q -- '-----BEGIN PRIVATE KEY-----' "$api_key_path"; then
+            echo "APPLE_API_KEY_PRIVATE must be the PEM text of AuthKey_<KEY_ID>.p8 (not Base64)." >&2
+            exit 1
+          fi
+          rm -f "$certificate_path"
+          echo "Temporary signing keychain and API key prepared."
+
+      - name: Prepare release bundle config (Developer ID)
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          release_config="$APPLE_CREDENTIAL_DIR/tauri-macos-release.json"
+          node scripts/release/tauri-release-config.cjs macos "$RELEASE_TAG" "$release_config"
+          echo "RELEASE_CONFIG=$release_config" >> "$GITHUB_ENV"
+
+      - name: Install macOS Stapler retry shim
+        run: |
+          set -euo pipefail
+          chmod +x "$GITHUB_WORKSPACE/.github/scripts/xcrun"
+          echo "$GITHUB_WORKSPACE/.github/scripts" >> "$GITHUB_PATH"
+          echo "GPT_WRAPPER_STAPLER_LOG_PATH=$RUNNER_TEMP/gpt-wrapper-stapler.log" >> "$GITHUB_ENV"
+
+      - name: Verify macOS Stapler retry shim
+        run: |
+          set -euo pipefail
+          expected="$GITHUB_WORKSPACE/.github/scripts/xcrun"
+          actual="$(command -v xcrun)"
+          [ "$actual" = "$expected" ] || { echo "Expected Stapler shim $expected, got $actual" >&2; exit 1; }
+          xcrun --find codesign >/dev/null
+          echo "Stapler retry shim enabled and passthrough verified: $actual"
+
+      - name: Build signed and notarized Apple Silicon .app and .dmg
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          set -euo pipefail
+          [ "$(command -v xcrun)" = "$GITHUB_WORKSPACE/.github/scripts/xcrun" ]
+          [ -s "$APPLE_API_KEY_PATH" ]
+          npm run tauri -- build --ci --target aarch64-apple-darwin --bundles app,dmg --config "$RELEASE_CONFIG" -- --locked
+
+      - name: Verify app (arch, Developer ID, hardened runtime, notarization, entitlement, Info.plist, resources)
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          app="$BUNDLE_DIR/macos/GPT Wrapper.app"
+          [ -d "$app" ] || { echo "Missing $app" >&2; exit 1; }
+          app_count="$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app' -type d | wc -l | tr -d ' ')"
+          [ "$app_count" -eq 1 ] || { echo "Expected exactly one .app, found $app_count" >&2; exit 1; }
+
+          test "$(lipo -archs "$app/Contents/MacOS/gpt-wrapper")" = "arm64"
+
+          codesign --verify --deep --strict --verbose=2 "$app"
+          app_info="$(codesign -dv --verbose=4 "$app" 2>&1)"
+          grep -Fq 'Authority=Developer ID Application: ' <<<"$app_info" \
+            || { echo "App is not signed by a Developer ID Application certificate." >&2; exit 1; }
+          if [[ "$APPLE_SIGNING_IDENTITY" == "Developer ID Application: "* ]]; then
+            grep -Fxq "Authority=$APPLE_SIGNING_IDENTITY" <<<"$app_info" \
+              || { echo "App was not signed with APPLE_SIGNING_IDENTITY." >&2; exit 1; }
+          fi
+          grep -Eq 'flags=.*\bruntime\b' <<<"$app_info" || { echo "Hardened runtime flag missing." >&2; exit 1; }
+          grep -Eq '^Timestamp=' <<<"$app_info" || { echo "Secure timestamp missing." >&2; exit 1; }
+          if grep -Eq '^Signature=adhoc' <<<"$app_info"; then echo "App is ad-hoc signed." >&2; exit 1; fi
+
+          xcrun stapler validate "$app"
+          spctl --assess --type execute --verbose=4 "$app"
+
+          entitlements="$(codesign -d --entitlements :- "$app" 2>/dev/null)"
+          grep -q 'com.apple.security.device.audio-input' <<<"$entitlements"
+          if grep -q 'com.apple.security.get-task-allow' <<<"$entitlements"; then
+            echo "Release app must not carry get-task-allow." >&2; exit 1
+          fi
+
+          plist="$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$plist" >/dev/null
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")" = "12.0"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = "cc.pedelec.gptwrapper"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "$RELEASE_VERSION"
+
+          test -s "$app/Contents/Resources/resources/ui-success-chime.wav"
+          test -s "$app/Contents/Resources/resources/ui-success-chime.LICENSE.txt"
+          test -s "$app/Contents/Resources/icon.icns"
+          echo "App verification passed."
+
+      - name: Sign check, notarize, staple and assess DMG
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          set -euo pipefail
+          dmg="$BUNDLE_DIR/dmg/GPT Wrapper_${RELEASE_VERSION}_aarch64.dmg"
+          [ -s "$dmg" ] || { echo "Missing DMG: $dmg" >&2; exit 1; }
+          dmg_count="$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' -type f | wc -l | tr -d ' ')"
+          [ "$dmg_count" -eq 1 ] || { echo "Expected exactly one DMG, found $dmg_count" >&2; exit 1; }
+
+          dmg_signed_by_developer_id() {
+            codesign --verify --strict "$dmg" >/dev/null 2>&1 || return 1
+            local info
+            info="$(codesign -dv --verbose=4 "$dmg" 2>&1)" || return 1
+            grep -Fq 'Authority=Developer ID Application: ' <<<"$info" && grep -Eq '^Timestamp=' <<<"$info"
+          }
+          if ! dmg_signed_by_developer_id; then
+            echo "DMG lacks a timestamped Developer ID signature; signing it now."
+            codesign --force --timestamp --keychain "$APPLE_KEYCHAIN_PATH" --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
+          fi
+          codesign --verify --strict --verbose=2 "$dmg"
+          dmg_signed_by_developer_id || { echo "DMG Developer ID signature check failed." >&2; exit 1; }
+
+          echo "Submitting DMG for notarization."
+          notary_json="$RUNNER_TEMP/notary-dmg.json"
+          set +e
+          xcrun notarytool submit "$dmg" \
+            --key "$APPLE_API_KEY_PATH" \
+            --key-id "$APPLE_API_KEY" \
+            --issuer "$APPLE_API_ISSUER" \
+            --wait \
+            --output-format json > "$notary_json"
+          submit_status=$?
+          set -e
+          if ! node scripts/release/notary-result.cjs "$notary_json" || [ "$submit_status" -ne 0 ]; then
+            echo "::error::DMG notarization failed (notarytool exit status $submit_status)."
+            submission_id="$(node scripts/release/notary-result.cjs --print-id "$notary_json")"
+            if [ -n "$submission_id" ]; then
+              xcrun notarytool log "$submission_id" \
+                --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" || true
+            fi
+            exit 1
+          fi
+
+          echo "Stapling DMG notarization ticket."
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
+
+          echo "Verifying the app inside the stapled DMG."
+          mount_point="$(mktemp -d "$RUNNER_TEMP/dmg-mount.XXXXXX")"
+          hdiutil attach "$dmg" -nobrowse -readonly -noautoopen -mountpoint "$mount_point" >/dev/null
+          trap 'hdiutil detach "$mount_point" -force >/dev/null 2>&1 || true' EXIT
+          mounted_app="$mount_point/GPT Wrapper.app"
+          test "$(lipo -archs "$mounted_app/Contents/MacOS/gpt-wrapper")" = "arm64"
+          codesign --verify --deep --strict --verbose=2 "$mounted_app"
+          xcrun stapler validate "$mounted_app"
+          spctl --assess --type execute --verbose=4 "$mounted_app"
+          hdiutil detach "$mount_point" >/dev/null
+          trap - EXIT
+
+          staging="$RUNNER_TEMP/release-assets"
+          mkdir -p "$staging"
+          asset="$staging/GPT-Wrapper_${RELEASE_VERSION}_aarch64.dmg"
+          cp "$dmg" "$asset"
+          cmp "$dmg" "$asset"
+          xcrun stapler validate "$asset"
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$asset"
+          hash="$(shasum -a 256 "$asset" | cut -d ' ' -f 1)"
+          echo "macOS DMG: \`$(basename "$asset")\` ($(stat -f %z "$asset") bytes, SHA-256 \`$hash\`)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep signed DMG as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpt-wrapper-${{ env.RELEASE_TAG }}-macos-arm64-dmg
+          path: ${{ runner.temp }}/release-assets/*.dmg
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+      - name: Report macOS Stapler diagnostics
+        if: always()
+        run: |
+          if [ -f "${GPT_WRAPPER_STAPLER_LOG_PATH:-}" ]; then
+            echo "::group::Stapler retries and ticket validation"
+            cat "$GPT_WRAPPER_STAPLER_LOG_PATH"
+            echo "::endgroup::"
+          else
+            echo "No Stapler diagnostics were recorded."
+          fi
+
+      - name: Clean up Apple signing credentials
+        if: always()
+        run: |
+          set +e
+          state_dir="${APPLE_KEYCHAIN_STATE_DIR:-}"
+          if [ -n "$state_dir" ] && [ -f "$state_dir/search-list" ]; then
+            original_search=()
+            while IFS= read -r keychain; do
+              [ -n "$keychain" ] && original_search+=("$keychain")
+            done < "$state_dir/search-list"
+            security list-keychains -d user -s ${original_search[@]+"${original_search[@]}"}
+          fi
+          if [ -n "$state_dir" ] && [ -s "$state_dir/default" ]; then
+            security default-keychain -d user -s "$(cat "$state_dir/default")"
+          fi
+          if [ -n "${APPLE_KEYCHAIN_PATH:-}" ] && [ -e "$APPLE_KEYCHAIN_PATH" ]; then
+            security delete-keychain "$APPLE_KEYCHAIN_PATH"
+          fi
+          if [ -n "${APPLE_CREDENTIAL_DIR:-}" ]; then
+            rm -rf "$APPLE_CREDENTIAL_DIR"
+          fi
+          [ -z "${APPLE_API_KEY_PATH:-}" ] || rm -f "$APPLE_API_KEY_PATH"
+          [ -z "$state_dir" ] || rm -rf "$state_dir"
+          echo "Apple signing credentials removed; original keychain state restored."
+          exit 0
+
+  publish:
+    name: Attach verified assets and publish
+    needs: [prepare, draft, windows, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_ID: ${{ needs.draft.outputs.release_id }}
+      TAG_COMMIT: ${{ needs.prepare.outputs.sha }}
+    steps:
+      - name: Check out the exact tag commit
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Confirm tag commit
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$TAG_COMMIT" ] || { echo "Checked-out commit is not $TAG_COMMIT" >&2; exit 1; }
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Download verified build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: gpt-wrapper-${{ env.RELEASE_TAG }}-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Check expected asset set
+        run: node scripts/release/release-metadata.cjs check-assets release-assets "$RELEASE_TAG"
+
+      - name: Confirm tag target and draft state
+        run: |
+          set -euo pipefail
+          remote_commit="$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)"
+          [ "$remote_commit" = "$TAG_COMMIT" ] || { echo "Tag $RELEASE_TAG moved to $remote_commit; refusing to publish." >&2; exit 1; }
+          release="$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '"\(.tag_name) \(.draft)"')"
+          [ "$release" = "$RELEASE_TAG true" ] || { echo "Release $RELEASE_ID is no longer the draft for $RELEASE_TAG ($release)." >&2; exit 1; }
+          count="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.RELEASE_TAG) | .id' | grep -c . || true)"
+          [ "$count" -eq 1 ] || { echo "Expected exactly one release for $RELEASE_TAG, found $count." >&2; exit 1; }
+
+      - name: Attach assets to the draft
+        run: |
+          set -euo pipefail
+          expected="$(ls release-assets)"
+          gh api "repos/$GH_REPO/releases/$RELEASE_ID/assets?per_page=100" --jq '.[].name' | while IFS= read -r name; do
+            if ! grep -Fxq "$name" <<<"$expected"; then
+              echo "Draft already holds an unexpected asset: $name. Remove it from the draft, then retry." >&2
+              exit 1
+            fi
+          done
+          # --clobber is only ever applied to this unpublished draft, so a retry
+          # replaces assets of an earlier failed attempt with the verified ones.
+          gh release upload "$RELEASE_TAG" release-assets/* --clobber
+
+      - name: Verify draft asset set
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/releases/$RELEASE_ID/assets?per_page=100" \
+            --jq '[.[] | {name, size, state}]' > "$RUNNER_TEMP/release-assets.json"
+          node scripts/release/release-metadata.cjs check-release "$RELEASE_TAG" "$RUNNER_TEMP/release-assets.json" release-assets
+
+      - name: Publish the release
+        run: |
+          set -euo pipefail
+          url="$(gh api -X PATCH "repos/$GH_REPO/releases/$RELEASE_ID" -F draft=false -f make_latest=true --jq .html_url)"
+          state="$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '"\(.draft) \(.tag_name)"')"
+          [ "$state" = "false $RELEASE_TAG" ] || { echo "Unexpected release state after publishing: $state" >&2; exit 1; }
+          remote_commit="$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)"
+          [ "$remote_commit" = "$TAG_COMMIT" ] || { echo "Tag target changed during publication." >&2; exit 1; }
+          echo "Published $url" | tee -a "$GITHUB_STEP_SUMMARY"

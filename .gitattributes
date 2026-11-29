@@ -1,0 +1,2 @@
+# Shell shim run by macOS release runners: must stay LF on every checkout.
+.github/scripts/xcrun text eol=lf

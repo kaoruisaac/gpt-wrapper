@@ -25,20 +25,71 @@ npm run tauri build
 
 The SolidJS tab bar and Settings UIs are built automatically by the Tauri dev/build flow; no separate frontend build step is required.
 
-## Windows releases
+## Downloads
 
-Commit the release workflow and app changes, push the commit, then create and push a version tag:
+Each GitHub Release from v0.0.8 on carries two assets:
+
+- **Windows x64:** `GPT.Wrapper_<version>_x64-setup.exe`, the NSIS per-user installer (not code-signed; SmartScreen may ask for confirmation).
+- **macOS Apple Silicon (M1 or later, macOS 12+):** `GPT-Wrapper_<version>_aarch64.dmg`, signed with a Developer ID Application certificate, notarized by Apple and stapled. Open the DMG and drag **GPT Wrapper** to Applications; Gatekeeper opens it normally, without right-click → Open or removing quarantine. There is no Intel Mac build.
+
+Releases up to v0.0.7 contain only the Windows installer.
+
+## Releases (maintainers)
+
+`.github/workflows/release.yml` is the only workflow that creates or publishes a GitHub Release. It runs when a `vX.Y.Z` tag is pushed (three numeric parts without leading zeroes; `v0.0.8-beta` and similar are rejected):
+
+1. **prepare** — checks out the exact tag commit, runs the release script tests, requires the tag to equal the version in `package.json`, `package-lock.json` (root and `packages[""]`), `src-tauri/Cargo.toml`, the `gpt-wrapper` entry of `src-tauri/Cargo.lock` and `src-tauri/tauri.conf.json`, and fails by name if any of the six Apple secrets is missing.
+2. **draft** — creates one draft Release for the tag with generated release notes, or reuses the existing draft. A Release that is already published is never modified.
+3. **windows** and **macos** run in parallel from the same tag commit and only produce Actions artifacts (14 days): the Windows x64 NSIS installer (`npm ci`, `--locked`), and the Developer ID signed, notarized and stapled Apple Silicon DMG. The macOS job also runs the Node and Rust unit tests.
+4. **publish** — only when both builds succeeded: checks the exact asset set, confirms the tag still points at the same commit, attaches the two assets to the draft, verifies them and publishes the Release as latest.
+
+If any step fails, the Release stays an unpublished draft, which is not visible to the public.
+
+To release a new version:
 
 ```powershell
-git tag v0.0.1
-git push origin v0.0.1
+npm run version 0.0.9
 ```
 
-The `.github/workflows/release-windows.yml` workflow runs when a `vX.X.X` tag is pushed (for example, `v0.0.1`). It builds a Windows x64 NSIS `*-setup.exe` installer and publishes it to the matching GitHub Release with automatically generated release notes. Only three-part numeric versions without leading zeroes are accepted; prerelease tags such as `v0.0.1-beta` are rejected.
+```powershell
+git commit -am "[chore]: release v0.0.9"
+```
 
-The installer and app version come from the tag through a temporary Tauri config override, so you do not need to edit `package.json`, `Cargo.toml`, or `tauri.conf.json` for each release. The workflow explicitly enables NSIS bundling and uses the committed npm and Cargo lockfiles. Tauri builds both frontend UIs automatically.
+```powershell
+git push origin main
+```
 
-GitHub Actions must be enabled for the repository. The workflow uses its built-in `GITHUB_TOKEN` with `contents: write`; no extra release token is required. Installers are currently unsigned. Successful builds also retain the installer as an Actions artifact for 14 days, including when release publishing fails. To retry a failed run, use **Actions → Release Windows NSIS → Re-run failed jobs**; an existing release receives replacement assets with the same filenames, while its title and notes are preserved.
+```powershell
+git tag v0.0.9
+```
+
+```powershell
+git push origin v0.0.9
+```
+
+`npm run version` updates all five version files, including the root crate entry of `Cargo.lock`. The workflow never changes versions and never creates or moves tags.
+
+**Retry and recovery**
+
+- A failed job (for example a transient notarization or Stapler error): **Actions → Release → Re-run failed jobs**. The same draft is reused; assets from the earlier failed attempt are replaced, only inside that draft.
+- Or run **Actions → Release → Run workflow** with an *existing* tag (for example `v0.0.9`). The workflow checks out that tag's commit, not the branch you start it from, and stops if the tag moved.
+- Missing secrets, a rejected notarization or a failed platform build never publish anything. Fix the cause and retry as above. If a draft holds an unexpected asset, delete that asset (or the whole draft) on GitHub first; the next run creates a new draft if none exists.
+- If the code itself must change, do not move the tag: bump to the next version and tag again.
+
+**macOS signing secrets** (repository → Settings → Secrets and variables → Actions; same format as Pedelec). Their values are never stored in the repository or printed in logs:
+
+| Secret | Content |
+| --- | --- |
+| `APPLE_CERTIFICATE` | Base64 of the exported Developer ID Application `.p12` (certificate **and** private key) |
+| `APPLE_CERTIFICATE_PASSWORD` | Password used when exporting that `.p12` |
+| `APPLE_SIGNING_IDENTITY` | Exact identity name, `Developer ID Application: <Name> (<TEAM_ID>)` |
+| `APPLE_API_ISSUER` | App Store Connect API Issuer ID (UUID) of the team key |
+| `APPLE_API_KEY` | App Store Connect API Key ID |
+| `APPLE_API_KEY_PRIVATE` | Full PEM text of `AuthKey_<KEY_ID>.p8`, including the `BEGIN`/`END PRIVATE KEY` lines (not Base64) |
+
+The macOS job imports the certificate into a temporary keychain under `RUNNER_TEMP` with a random password, checks that `APPLE_SIGNING_IDENTITY` is in it, and writes the `.p8` to a restricted temporary file. A release-only Tauri config override (`scripts/release/tauri-release-config.cjs`) replaces only the ad-hoc `signingIdentity` with the Developer ID and checks that Hardened Runtime, the entitlement, bundle identifier, resources and minimum macOS 12.0 are unchanged. Tauri signs and notarizes the `.app`. An `xcrun` shim (`.github/scripts/xcrun` → `scripts/release/macos-stapler.cjs`) retries `stapler staple` up to three times and only succeeds after `stapler validate` passes. The workflow then checks the app: ARM64, `codesign --verify --deep --strict`, Developer ID authority, hardened runtime, secure timestamp, stapled ticket, `spctl --assess --type execute`, microphone entitlement, Info.plist and bundled resources. It notarizes the DMG with `notarytool submit --wait` (only `Accepted` passes), staples and validates it, assesses it with `spctl --assess --type open --context context:primary-signature`, and re-checks the app inside the mounted DMG. The keychain, certificate and API key are always removed and the original keychain list restored, including when a step fails.
+
+GitHub Actions must be enabled for the repository. Only the draft and publish jobs get `contents: write` through the built-in `GITHUB_TOKEN`; the build jobs are read-only and no extra release token is required.
 
 ## macOS (Apple Silicon) development and builds
 
@@ -55,7 +106,7 @@ npm run tauri -- build --target aarch64-apple-darwin
 
 Outputs: `src-tauri/target/aarch64-apple-darwin/release/bundle/macos/GPT Wrapper.app` and `src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/GPT Wrapper_<version>_aarch64.dmg`. `tauri.macos.conf.json` selects the `app`/`dmg` bundles and `tauri.windows.conf.json` keeps Windows on `nsis`, so `npm run tauri build` picks the right bundle on each OS; explicit `--bundles` / `--config` overrides still apply on top.
 
-**Signing:** builds are ad-hoc signed (`signingIdentity: "-"`, Hardened Runtime, entitlement `com.apple.security.device.audio-input` only). There is no Developer ID signature and no notarization, so Gatekeeper rejects the app when it is downloaded: for internal testing open it with right-click → **Open** (or remove the quarantine attribute yourself). Do not distribute these builds as release-quality macOS software; Developer ID signing + notarization is a later, human decision. Because the ad-hoc signature changes with every build, macOS may ask for microphone permission again after each rebuild.
+**Signing (local builds):** local and development builds stay ad-hoc signed (`signingIdentity: "-"`, Hardened Runtime, entitlement `com.apple.security.device.audio-input` only) and need no Apple account. Gatekeeper rejects such a build once it is downloaded, so use it only for your own testing (right-click → **Open**). Because the ad-hoc signature changes with every build, macOS may ask for microphone permission again after each rebuild. Only the release workflow produces Developer ID signed, notarized builds (see **Releases**), and it never falls back to an ad-hoc or unsigned build.
 
 **macOS behavior differences**
 - Default PTT, Explicit Submit and Switch Tabs shortcuts use Control + Command (global hotkeys on macOS are system-wide, so plain Command+key would break other apps): PTT `⌃⌘0` / `⌃⌘Num0`, Explicit Submit `⌃⌘.` / `⌃⌘Num.`, Switch Tabs `⌃⌘=` / `⌃⌘Num+`. Settings → Shortcuts additionally accepts Command with exactly one of Control / Option / Shift and rejects known macOS system shortcuts (input sources, Spaces, screenshots, lock screen, force quit, Dock, zoom, Finder hidden files) with an explicit message. A settings file that still holds the Windows default list is migrated to the macOS defaults once; custom bindings are kept. If a saved shortcut cannot be registered at launch, the app still starts, falls back to the macOS defaults and shows the problem in Settings → Shortcuts. Hotkeys use Carbon `RegisterEventHotKey`, so no Accessibility or Input Monitoring permission is requested.
@@ -65,7 +116,7 @@ Outputs: `src-tauri/target/aarch64-apple-darwin/release/bundle/macos/GPT Wrapper
 - Right-clicking a link offers **在新分頁中開啟連結** and **在預設瀏覽器開啟連結**; `target=_blank` / `window.open` always go to the default browser and never open uncontrolled WebKit windows.
 - **Devices (ESP32) are not supported on macOS yet.** The Devices page shows `unsupported_platform`; no Bluetooth scan, Wi-Fi provisioning, UDP receiver, audio bridge or pairing file is used.
 
-**macOS CI:** `.github/workflows/release-macos.yml` builds the unsigned/ad-hoc `.app` (zipped) and `.dmg` on `vX.Y.Z` tags (with the same tag guard as Windows) or manually, runs the unit tests, verifies architecture/signature/entitlement/Info.plist, and keeps them as Actions artifacts (`gpt-wrapper-<tag>-macos-arm64-unsigned`, 14 days). It never creates a GitHub Release; only if the repository variable `MACOS_RELEASE_UPLOAD` is `true` does it wait for the Release created by `release-windows.yml` and add its uniquely named `*_aarch64*` assets without overwriting anything. No signing secrets are used.
+**macOS CI smoke build:** `.github/workflows/macos-adhoc-build.yml` runs only manually (**Actions → Run workflow**). It runs the unit tests, builds the ad-hoc `.app` (zipped) and `.dmg`, verifies architecture/signature/entitlement/Info.plist/resources and keeps them as an Actions artifact (`gpt-wrapper-ci-<sha>-macos-arm64-adhoc-unsigned`, 14 days). It uses no secrets and never creates or uploads to a GitHub Release.
 
 ## Usage
 

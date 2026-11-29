@@ -57,6 +57,24 @@ try {
     ),
   });
 
+  // Keep the root crate entry in Cargo.lock in step, so `cargo ... --locked`
+  // and the release version check accept the new version.
+  const lockFile = "src-tauri/Cargo.lock";
+  const lock = fs.readFileSync(path.join(root, lockFile), "utf8");
+  const crateName = /^name[ \t]*=[ \t]*"([^"\r\n]*)"/m.exec(section)?.[1];
+  const lockEntry = new RegExp(
+    `(^\\[\\[package\\]\\][ \\t]*\\r?\\nname[ \\t]*=[ \\t]*"${crateName?.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"[ \\t]*\\r?\\nversion[ \\t]*=[ \\t]*)"[^"\\r\\n]*"`,
+    "gm",
+  );
+  const lockMatches = crateName ? lock.match(lockEntry) : null;
+  if (!lockMatches || lockMatches.length !== 1) {
+    throw new Error(`${lockFile} must contain exactly one [[package]] entry for the root crate`);
+  }
+  updates.push({
+    file: lockFile,
+    content: lock.replace(lockEntry, (_, prefix) => `${prefix}"${version}"`),
+  });
+
   for (const { file, content } of updates) {
     fs.writeFileSync(path.join(root, file), content, "utf8");
   }
