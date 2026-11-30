@@ -166,8 +166,8 @@ export default function ShortcutsSettings() {
       <h2 class="shortcut-heading">全域快捷鍵</h2>
       <For each={[
         { id: "ptt" as Action, title: "PTT 聽寫", desc: "按住開始聽寫，放開結束；是否自動送出由 General 控制。" },
-        { id: "submit" as Action, title: "Explicit Submit", desc: "前景送出訊息；隱藏至系統匣時切換預設專案。" },
-        { id: "switchTabs" as Action, title: "Switch Tabs", desc: "短按切換下一個 Tab；長按 400ms 建立 Tab。" },
+        { id: "submit" as Action, title: "Explicit Submit", desc: "前景送出訊息；隱藏至系統匣時嗚醒 App。" },
+        { id: "switchTabs" as Action, title: "Switch Tabs", desc: "前景：短按切換 Tab，長按 400ms 建立 Tab。系統匣：短按切換預設專案，長按切換 GPT / Claude。" },
         { id: "closeTab" as Action, title: "Close Tab", desc: "關閉目前平台正在顯示的 Tab。" },
         { id: "hideToTray" as Action, title: "Hide to Tray", desc: "隱藏 App 至系統匣，保留 Tab 與生成中的回覆。" },
       ]}>

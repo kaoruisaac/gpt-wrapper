@@ -1659,7 +1659,11 @@ fn handle_tab_page_load(
             if !tabs.loaded_tabs.insert(tab_id) {
                 return;
             }
-            (tabs.active_tab_id == Some(tab_id), true)
+            let hidden = app_handle
+                .state::<TrayVisibilityState>()
+                .tray_hidden
+                .load(Ordering::SeqCst);
+            (tabs.active_tab_id == Some(tab_id) && !hidden, true)
         } else {
             return;
         }
@@ -1941,8 +1945,7 @@ fn create_tab_with_spec(
     snapshot(app_handle)
 }
 
-// The standby tab serves the provider that was visible when the window was
-// hidden to the tray.
+// The standby tab serves the selected provider, including tray-only switches.
 fn standby_provider(app: &AppHandle) -> Result<Provider, String> {
     let state = app.state::<TabState>();
     let tabs = state.lock()?;
@@ -2254,7 +2257,7 @@ fn promote_standby_ptt_tab(app_handle: &AppHandle) -> Result<(usize, bool), Stri
             provider,
         });
         // Explicit internal provider activation: the standby belongs to the
-        // provider that was visible when the window went to the tray.
+        // provider selected while the window was in the tray.
         let provider_changed = tabs.active_provider != provider;
         if provider_changed {
             tabs.provider_epoch = tabs.provider_epoch.wrapping_add(1);
@@ -2364,6 +2367,7 @@ pub(crate) enum DesktopAction {
 }
 
 fn hide_main_to_tray(app: &AppHandle) -> Result<(), String> {
+    switch_tabs_gesture::cancel_all(app);
     let window = app
         .get_window(MAIN_WINDOW_LABEL)
         .ok_or("main window is missing")?;
@@ -2408,6 +2412,32 @@ fn toggle_device_provider(app: &AppHandle, expected_epoch: u64) -> Result<(), St
     };
     switch_provider_if_current(app, provider, Some(expected_epoch))?;
     refresh_tab_host(app);
+    Ok(())
+}
+
+// Tray-only switches keep the native window hidden and never focus a child WebView.
+fn switch_in_tray(app: &AppHandle, long: bool) -> Result<(), String> {
+    if !app
+        .state::<TrayVisibilityState>()
+        .tray_hidden
+        .load(Ordering::SeqCst)
+        || settings_has_focus(app)
+        || !app.state::<PttState>().0.safe_for_background_switch()
+    {
+        return Ok(());
+    }
+    let current = active_provider(app)?;
+    if !long {
+        background_project_switcher::press(app, current);
+        return Ok(());
+    }
+    let next = match current {
+        Provider::Chatgpt => Provider::Claude,
+        Provider::Claude => Provider::Chatgpt,
+    };
+    switch_provider_internal(app, next)?;
+    refresh_tab_host(app);
+    background_project_switcher::show_current(app, next);
     Ok(())
 }
 
@@ -2533,15 +2563,32 @@ fn switch_provider_if_current(
     let plan = tabs.begin_provider_switch(provider)?;
     drop(tabs);
     let Some(plan) = plan else {
-        focus_active_tab(app_handle);
+        if !app_handle
+            .state::<TrayVisibilityState>()
+            .tray_hidden
+            .load(Ordering::SeqCst)
+        {
+            focus_active_tab(app_handle);
+        }
         return snapshot(app_handle);
     };
-    let result = run_provider_switch(app_handle, &tracker, provider, &plan);
+    let hidden = app_handle
+        .state::<TrayVisibilityState>()
+        .tray_hidden
+        .load(Ordering::SeqCst);
+    let result = run_provider_switch(app_handle, &tracker, provider, &plan, hidden);
     if let Ok(mut tabs) = state.lock() {
         tabs.end_provider_switch();
     }
     result?;
     persist_active_provider(app_handle);
+    if hidden {
+        // Pinned provider scripts require a new standby WebView, not just a URL change.
+        discard_standby_ptt_tab(app_handle);
+        if let Err(error) = ensure_standby_ptt_tab(app_handle) {
+            eprintln!("[gpt-wrapper] failed to warm switched standby: {error}");
+        }
+    }
     println!(
         "[gpt-wrapper] provider switched {:?} -> {provider:?}",
         plan.previous_provider
@@ -2554,6 +2601,7 @@ fn run_provider_switch(
     tracker: &Arc<PttTracker>,
     provider: Provider,
     plan: &ProviderSwitchPlan,
+    hidden: bool,
 ) -> Result<(), String> {
     let state = app_handle.state::<TabState>();
     let previous = plan
@@ -2579,7 +2627,11 @@ fn run_provider_switch(
             .hide()
             .map_err(|error| format!("failed to hide current tab: {error}"))?;
     }
-    let restore_previous = || show_tab_if_loaded(app_handle, plan.previous_tab);
+    let restore_previous = || {
+        if !hidden {
+            show_tab_if_loaded(app_handle, plan.previous_tab);
+        }
+    };
 
     // PTT may have been pressed while the WebViews were changing.
     if let Some(reason) = tracker.provider_switch_blocker() {
@@ -2589,14 +2641,14 @@ fn run_provider_switch(
 
     match (target, spec) {
         (Some((id, webview, loaded)), _) => {
-            if loaded {
+            if loaded && !hidden {
                 if let Err(error) = webview.show() {
                     restore_previous();
                     return Err(format!("failed to show tab {id}: {error}"));
                 }
             }
             state.lock()?.commit_provider_switch(provider, Some(id));
-            if loaded {
+            if loaded && !hidden {
                 let _ = webview.set_focus();
             }
             Ok(())
@@ -2971,6 +3023,7 @@ fn refresh_tab_host(app_handle: &AppHandle) {
 }
 
 fn restore_main_window_from_tray(app_handle: &AppHandle) {
+    switch_tabs_gesture::cancel_all(app_handle);
     background_project_switcher::dismiss(app_handle);
     app_handle
         .state::<TrayVisibilityState>()
@@ -3770,8 +3823,7 @@ fn handle_ptt_event(app_handle: &AppHandle, event: PttEvent, tracker: &Arc<PttTr
         switch_tabs_gesture::cancel_all(app_handle);
         tab_combo_gesture::cancel_all(app_handle);
     }
-    // Tray-only Submit must never borrow a pending PTT target or a deferred Send.
-    // Run before the foreground defer/target routing; this path needs no active tab.
+    // A tray-only Submit is exclusively a wake action, never a deferred Send.
     if app_handle
         .state::<TrayVisibilityState>()
         .tray_hidden
@@ -3779,13 +3831,9 @@ fn handle_ptt_event(app_handle: &AppHandle, event: PttEvent, tracker: &Arc<PttTr
         && matches!(event, PttEvent::SubmitKeyboard(_) | PttEvent::SubmitDevice)
     {
         if tracker.safe_for_background_switch() {
-            // The provider that was visible when the window went to the tray.
-            match standby_provider(app_handle) {
-                Ok(provider) => background_project_switcher::press(app_handle, provider),
-                Err(error) => eprintln!("[gpt-wrapper] background Project switch failed: {error}"),
-            }
+            restore_main_window_from_tray(app_handle);
         } else {
-            eprintln!("[gpt-wrapper] background Project switch rejected: PTT/Finish still active");
+            eprintln!("[gpt-wrapper] tray Submit wake rejected: PTT/Finish still active");
         }
         return;
     }

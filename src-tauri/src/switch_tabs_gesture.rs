@@ -30,6 +30,25 @@ enum Action {
     Cycle,
     Create,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dispatch {
+    CycleTab,
+    CreateTab,
+    DefaultProject,
+    ToggleProvider,
+}
+
+impl Action {
+    fn dispatch(self, tray_hidden: bool) -> Dispatch {
+        match (self, tray_hidden) {
+            (Self::Cycle, false) => Dispatch::CycleTab,
+            (Self::Create, false) => Dispatch::CreateTab,
+            (Self::Cycle, true) => Dispatch::DefaultProject,
+            (Self::Create, true) => Dispatch::ToggleProvider,
+        }
+    }
+}
+
 struct Active {
     source: Source,
     started: Instant,
@@ -137,9 +156,15 @@ pub fn perform_device(app: &AppHandle, create: bool) {
     }
 }
 fn perform(app: &AppHandle, action: Action) {
-    let result = match action {
-        Action::Cycle => crate::cycle_tab_internal(app),
-        Action::Create => crate::create_tab_internal(app).map(|_| crate::refresh_tab_host(app)),
+    let hidden = app
+        .state::<crate::TrayVisibilityState>()
+        .tray_hidden
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let result = match action.dispatch(hidden) {
+        Dispatch::CycleTab => crate::cycle_tab_internal(app),
+        Dispatch::CreateTab => crate::create_tab_internal(app).map(|_| crate::refresh_tab_host(app)),
+        Dispatch::DefaultProject => crate::switch_in_tray(app, false),
+        Dispatch::ToggleProvider => crate::switch_in_tray(app, true),
     };
     if let Err(error) = result {
         eprintln!("[gpt-wrapper] Switch Tabs {action:?} failed: {error}");
@@ -224,6 +249,14 @@ mod tests {
     fn k() -> Source {
         Source::Keyboard(17)
     }
+    #[test]
+    fn short_and_long_route_by_tray_visibility() {
+        assert_eq!(Action::Cycle.dispatch(false), Dispatch::CycleTab);
+        assert_eq!(Action::Create.dispatch(false), Dispatch::CreateTab);
+        assert_eq!(Action::Cycle.dispatch(true), Dispatch::DefaultProject);
+        assert_eq!(Action::Create.dispatch(true), Dispatch::ToggleProvider);
+    }
+
     #[test]
     fn short_long_and_repeat_are_exclusive() {
         let start = Instant::now();

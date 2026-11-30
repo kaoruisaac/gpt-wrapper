@@ -1,4 +1,4 @@
-//! Tray-only Explicit Submit switcher; standby navigation is scheduled separately.
+//! Tray-only Switch key project selector; standby navigation is scheduled separately.
 use std::{
     sync::Mutex,
     thread,
@@ -47,6 +47,10 @@ enum TimerAction {
 impl Session {
     fn active(&self, now: Instant) -> bool {
         !self.hide_pending && self.deadline.is_some_and(|deadline| now < deadline)
+    }
+
+    fn should_cycle(&self, now: Instant, display_only: bool) -> bool {
+        !display_only && self.active(now)
     }
 
     fn update(&mut self, now: Instant, label: String) -> u64 {
@@ -413,6 +417,16 @@ pub fn dismiss(app: &AppHandle) {
 /// `provider` is the provider visible when the window went to the tray; only
 /// that provider's Default Project is previewed or rotated.
 pub fn press(app: &AppHandle, provider: Provider) {
+    select(app, provider, false);
+}
+
+// A provider toggle displays the new provider without cycling its default.
+// Subsequent short presses within the toast session may cycle as usual.
+pub fn show_current(app: &AppHandle, provider: Provider) {
+    select(app, provider, true);
+}
+
+fn select(app: &AppHandle, provider: Provider, display_only: bool) {
     let state = app.state::<BackgroundProjectSwitcherState>();
     let (generation, label) = {
         // Serialize input selection transactions without holding the Toast
@@ -425,7 +439,7 @@ pub fn press(app: &AppHandle, provider: Provider) {
             let Ok(session) = state.session.lock() else {
                 return;
             };
-            (session.active(now), session.generation)
+            (session.should_cycle(now, display_only), session.generation)
         };
         let result = if continuing_session {
             update_project_settings(app, provider, |settings| {
@@ -534,6 +548,19 @@ mod tests {
         assert_eq!(label_for(Provider::Chatgpt, &s), "G · ChatGPT.com");
         s.projects.clear();
         assert_eq!(next_id(&s), None);
+    }
+
+    #[test]
+    fn provider_toggle_only_displays_then_short_press_can_cycle() {
+        let mut session = Session::default();
+        let start = Instant::now();
+        assert!(!session.should_cycle(start, false));
+        session.update(start, "G".into());
+        let switched = start + Duration::from_millis(400);
+        assert!(!session.should_cycle(switched, true));
+        session.update(switched, "C".into());
+        assert!(session.should_cycle(switched, false));
+        assert!(!session.should_cycle(switched + TOAST_DURATION, false));
     }
 
     #[test]
