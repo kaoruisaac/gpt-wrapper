@@ -1,4 +1,4 @@
-//! ESP32 Devices on platforms without the Windows backend (macOS v1).
+//! ESP32 Devices on platforms without a device backend.
 //!
 //! The Settings UI keeps the same commands and data types, but nothing is
 //! started: no BLE scan/pairing, UDP host receiver, Wi-Fi provisioning,

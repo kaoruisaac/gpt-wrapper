@@ -1,6 +1,6 @@
 # GPT Wrapper
 
-Tauri app for **Windows (x64, WebView2)** and **macOS (Apple Silicon, WKWebView)** that keeps ChatGPT and Claude Web available as a push-to-talk dictation window with multiple tabs in one native window. Both platforms share one Rust Core (tabs, providers, PTT state machine, settings); only native differences live in `src-tauri/src/platform/{windows,macos}.rs`. ESP32 devices are Windows-only for now.
+Tauri app for **Windows (x64, WebView2)** and **macOS (Apple Silicon, WKWebView)** that keeps ChatGPT and Claude Web available as a push-to-talk dictation window with multiple tabs in one native window. Both platforms share the Rust logic for tabs, providers, PTT, settings and ESP32 control. Each platform uses native APIs for Bluetooth, credential storage and audio.
 
 ## Run
 
@@ -114,7 +114,7 @@ Outputs: `src-tauri/target/aarch64-apple-darwin/release/bundle/macos/GPT Wrapper
 - Closing the window hides GPT Wrapper to the **Menu Bar** (click the status item for Open / Settings / Quit); clicking the Dock icon also brings the window back. Quit (menu, ⌘Q) exits completely. Login autostart uses a per-user LaunchAgent with `--autostart` (starts hidden in the Menu Bar).
 - Completion cards and the Default Project toast are non-activating panels: they never take focus from the app you are using, including when you click a card's ×. The completion chime plays through AppKit.
 - Right-clicking a link offers **在新分頁中開啟連結** and **在預設瀏覽器開啟連結**; `target=_blank` / `window.open` always go to the default browser and never open uncontrolled WebKit windows.
-- **Devices (ESP32) are not supported on macOS yet.** The Devices page shows `unsupported_platform`; no Bluetooth scan, Wi-Fi provisioning, UDP receiver, audio bridge or pairing file is used.
+- **Devices (ESP32)** supports pairing, controller gestures and microphone streaming on macOS. Allow Bluetooth and Local Network access when macOS prompts. The selected device works in the foreground and background, so an otherwise eligible operation can still run while the screen is locked. Sleep and switching out of the current user session cancel device work.
 
 **macOS CI smoke build:** `.github/workflows/macos-adhoc-build.yml` runs only manually (**Actions → Run workflow**). It runs the unit tests, builds the ad-hoc `.app` (zipped) and `.dmg`, verifies architecture/signature/entitlement/Info.plist/resources and keeps them as an Actions artifact (`gpt-wrapper-ci-<sha>-macos-arm64-adhoc-unsigned`, 14 days). It uses no secrets and never creates or uploads to a GitHub Release.
 
@@ -126,7 +126,7 @@ Outputs: `src-tauri/target/aarch64-apple-darwin/release/bundle/macos/GPT Wrapper
    - The **G / C** switcher at the far left of the tab bar chooses ChatGPT (G) or Claude (C). Each provider has its own tabs and remembers its last active tab; the other provider's tabs stay loaded in the background (drafts and running replies continue). `+`, drag-reorder, close and the Switch Tabs shortcut only act on the visible provider. Closing a provider's last tab leaves its list empty until you press `+` or switch back to it. The first visit to Claude opens https://claude.ai; the selected provider is restored on the next launch (older installs start on G). Switching is refused while PTT is held, a dictation Finish is still running, or a PTT recovery check is in progress.
    - PTT, Submit, Switch Tabs, the auto-submit setting and the ESP32 controller work the same on both providers and act on the tab where the press started. On Claude the app clicks `口述輸入` to start and `完成聽寫` to finish dictation (Finish never sends). With auto-submit on, it waits until the dictated text has appeared and stayed unchanged and **傳送訊息** is available, then clicks Send once; if that does not happen within 15 seconds the draft stays unsent. Claude replies (`停止回應` visible) drive the same tab status light and background completion notification as ChatGPT.
    - Settings → Shortcuts also offers **Close Tab (`Ctrl+Minus`)** and **Hide to Tray (`Ctrl+Shift+Minus`)** on Windows/macOS. Close targets the currently visible provider's active Tab at execution time; Hide preserves Tabs and running replies. Both do nothing while tray-hidden, while Settings has focus, or during PTT/Finish/recovery. A custom binding takes priority over another action's default binding; the overridden default stays visible in Settings but does not fire. Custom/custom conflicts are rejected, and OS registration failures restore the previous settings. Long key holds trigger close/hide only once.
-   - ESP32 V2 firmware 0.7.0 reports raw button events; Rust decides single/combination and short/long actions, including **Submit + Switch** in either order within 100ms: release before 400ms to close the current Tab, hold at least 400ms to hide to the tray. Independent Submit uses a 100ms event-time window (normal held-input proof within 125ms plus transport); PTT + Submit retains priority and its reset behavior. Update the App before firmware; see [ESP32 V2 build, protocol and upload instructions](<ESP32 V2/README.md>). This hardware integration uses the existing Windows backend; macOS ESP32 support remains a separate task.
+   - ESP32 V2 firmware 0.7.0 reports raw button events. Press **PTT + Submit + Switch** in any order within 100 ms, with all three overlapping, then release all three to switch between ChatGPT and Claude. This works without the audio bridge. **Submit + Switch** still closes the current tab on release before 400 ms or hides to the tray at 400 ms. Standalone Submit and device PTT wait for evidence that excludes a three-button press, normally within 125 ms plus transport from the first debounced press. PTT + Submit retains its recording and device reset behavior. [ESP32 V2 build and protocol guide](<ESP32 V2/README.md>)
 4. Hold `Ctrl + 0` on either the main keyboard row or numeric keypad.
 5. When the app is visible, dictation starts in the current active tab.
 6. Speak while holding the shortcut, then release it to finish dictation.
@@ -199,7 +199,7 @@ Settings → Devices now contains the ESP32 Add Device wizard: BLE Security-1, p
 
 **Deprecated Android prototype:** The `android/` project is retained for historical reference only and is no longer an actively supported controller. See [Android legacy README](android/README.md). The Android Bluetooth Controller has been retired. The app no longer starts its GATT central, receives Android control events or exposes its Scan/Approve/Disconnect/Forget/Enable commands. An existing private `ble-controller.json` is left on disk but is never read or used. Windows Bluetooth bonds are left intact. ESP32 provisioning uses its own Protocomm protocol and scans only after Add Device.
 
-ESP32 records are stored in `esp32-pairs.dpapi` under the current user's app configuration directory. Pending transactions are quarantined after restart; an uncertain result requires physical five-second reset and re-pairing. Forget clears only the local record. The Receiver exclusively reserves UDP 3335/3333; a conflict is shown in Devices and can be retried after the other program stops. No Python tool is a runtime dependency. The Rust and Arduino SDK versions are unchanged; added crypto/XML/CPAL audio dependencies and native WLAN/session/desktop features are documented by the pairing sources and firmware guide. A reproducible public OpenSSL Security-1 fixture is generated with `node scripts/esp32-security1-fixture.cjs`.
+ESP32 records are stored under the current user's app configuration directory. Windows uses `esp32-pairs.dpapi` with DPAPI. macOS uses `esp32-pairs.sealed` with a key in the current user's Keychain. On macOS you can enter Wi-Fi details manually if the current network or its saved password is unavailable. Pending transactions are quarantined after restart. An uncertain result requires a physical five-second reset and re-pairing. Forget clears only the local record. The Receiver exclusively reserves UDP 3335/3333. Devices reports a port conflict and offers a retry. A reproducible public OpenSSL Security-1 fixture is generated with `node scripts/esp32-security1-fixture.cjs`.
 
 The ESP32 security model is for personal use: Security-1 uses a shared fixed PoP
 automatically supplied by the App. It cannot provide production-grade device
@@ -217,9 +217,10 @@ PTT ownership, deferred events, queued device Submit, generation guards and Star
 
 Focused checks: `npm run frontend:build`, `cargo check --manifest-path src-tauri/Cargo.toml`, `cargo test --manifest-path src-tauri/Cargo.toml`, and `node --test src-tauri/tests/*.test.cjs tests/*.test.cjs`. Phase 1 regression evidence and physical UAT status are recorded in `.agent_temp/esp32-product-integration-requirements/phase-1-validation.md`.
 
-For ESP32 Dictation, install [VB-CABLE](https://vb-audio.com/Cable/) yourself, then
-use Devices → Audio Bridge → Recheck. CABLE Input is the Rust playback endpoint;
-CABLE Output is resolved in the target ChatGPT origin for this Dictation only.
+For ESP32 Dictation, install VB-CABLE for your platform, then use Devices → Audio
+Bridge → Recheck. Windows uses CABLE Input for playback and CABLE Output for
+dictation. macOS uses the VB-Cable input and output. The app resolves the capture
+endpoint inside the ChatGPT or Claude tab used for dictation. [VB-CABLE downloads](https://vb-audio.com/Cable/)
 Fixed +12dB gain/limiter and automatic bounded jitter buffering require no sliders.
 Missing audio disables ESP32 Dictation while a fresh independent authenticated
 Submit remains usable. Foreground independent hardware Submit targets the current

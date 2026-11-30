@@ -52,11 +52,13 @@ pub struct Store {
     pub path: PathBuf,
     pub data: Data,
 }
+#[cfg(windows)]
 #[repr(C)]
 struct Blob {
     len: u32,
     ptr: *mut u8,
 }
+#[cfg(windows)]
 #[link(name = "crypt32")]
 unsafe extern "system" {
     fn CryptProtectData(
@@ -78,12 +80,14 @@ unsafe extern "system" {
         output: *mut Blob,
     ) -> i32;
 }
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LocalFree(ptr: *mut u8) -> *mut u8;
     fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
 }
-fn protect(input: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
+#[cfg(windows)]
+fn protect(_path: &Path, input: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
     if input.len() > 1024 * 1024 {
         return Err("store_too_large".into());
     }
@@ -133,7 +137,7 @@ impl Store {
     pub fn load(path: PathBuf) -> Result<Self, String> {
         let data = match fs::read(&path) {
             Ok(encrypted) => {
-                let mut plaintext = protect(&encrypted, false)?;
+                let mut plaintext = protect(&path, &encrypted, false)?;
                 let parsed =
                     serde_json::from_slice::<Data>(&plaintext).map_err(|_| "invalid_pair_store");
                 plaintext.zeroize();
@@ -165,14 +169,20 @@ impl Store {
     }
     pub fn save(&mut self, next: Data) -> Result<(), String> {
         let mut plain = serde_json::to_vec(&next).map_err(|_| "store_encode")?;
-        let protected = protect(&plain, true);
+        let protected = protect(&self.path, &plain, true);
         plain.zeroize();
         let protected = protected?;
         let parent = self.path.parent().ok_or("store_path")?;
         fs::create_dir_all(parent).map_err(|_| "store_directory")?;
         let temp = parent.join(format!(".esp32-{}.tmp", uuid::Uuid::new_v4()));
         let result = (|| {
-            let mut file = OpenOptions::new()
+            let mut options = OpenOptions::new();
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options
                 .write(true)
                 .create_new(true)
                 .open(&temp)
@@ -191,6 +201,7 @@ impl Store {
         Ok(())
     }
 }
+#[cfg(windows)]
 fn atomic_replace(temp: &Path, path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     let a: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -200,6 +211,69 @@ fn atomic_replace(temp: &Path, path: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+#[cfg(target_os = "macos")]
+fn atomic_replace(temp: &Path, path: &Path) -> Result<(), String> {
+    fs::rename(temp, path).map_err(|_| "persist_failed".to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn protect(path: &Path, input: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
+    use aes_gcm::{
+        aead::{Aead, KeyInit},
+        Aes256Gcm,
+    };
+    use zeroize::Zeroizing;
+
+    const HEADER: &[u8] = b"GPTWPAIR1";
+    if input.len() > 1024 * 1024 {
+        return Err("store_too_large".into());
+    }
+    let key = Zeroizing::new(store_key(path, encrypt)?);
+    let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| "keychain_key_invalid")?;
+    if encrypt {
+        let nonce = super::wire::random::<12>();
+        let sealed = cipher
+            .encrypt((&nonce).into(), input)
+            .map_err(|_| "store_encrypt")?;
+        Ok([HEADER, &nonce, &sealed].concat())
+    } else {
+        let payload = input.strip_prefix(HEADER).ok_or("invalid_pair_store")?;
+        let nonce: [u8; 12] = payload
+            .get(..12)
+            .ok_or("invalid_pair_store")?
+            .try_into()
+            .map_err(|_| "invalid_pair_store")?;
+        cipher
+            .decrypt((&nonce).into(), &payload[12..])
+            .map_err(|_| "store_decrypt".into())
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn store_key(path: &Path, encrypt: bool) -> Result<Vec<u8>, String> {
+    use security_framework::passwords::{get_generic_password, set_generic_password};
+    use zeroize::Zeroizing;
+    const SERVICE: &str = "cc.pedelec.gptwrapper.esp32-pair-store";
+    let account = path.to_str().ok_or("store_path")?;
+    match get_generic_password(SERVICE, account) {
+        Ok(key) => Ok(key),
+        Err(error) if error.code() == -25300 && encrypt && !path.exists() => {
+            let key = Zeroizing::new(super::wire::random::<32>());
+            set_generic_password(SERVICE, account, &key[..])
+                .map_err(|_| "keychain_write_failed")?;
+            Ok(key.to_vec())
+        }
+        Err(_) => Err("keychain_unavailable".into()),
+    }
+}
+
+#[cfg(all(target_os = "macos", test))]
+fn store_key(path: &Path, _encrypt: bool) -> Result<Vec<u8>, String> {
+    use sha2::{Digest, Sha256};
+    // Exercise file encryption and atomic writes on CI without a login Keychain.
+    Ok(Sha256::digest(path.as_os_str().as_encoded_bytes()).to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

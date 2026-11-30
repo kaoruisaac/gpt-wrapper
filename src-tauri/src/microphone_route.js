@@ -250,7 +250,7 @@
   };
 
   window.__GPT_WRAPPER_MIC_ROUTE__ = {
-    async installDictationLease(id) {
+    async installDictationLease(id, macos = false) {
       if (typeof id !== "string" || id.length !== 36 || deviceLease) return;
       const lease = { id, deviceId: null, revoked: false, tracks: new Set() };
       deviceLease = lease;
@@ -258,7 +258,8 @@
         const devices = await media.enumerateDevices();
         const cables = devices.filter(d => d.kind === "audioinput" && d.deviceId &&
           !["default", "communications"].includes(d.deviceId) &&
-          /^CABLE Output \(/.test(d.label) && d.label.includes("VB-Audio"));
+          (macos ? /^VB-Cable$/i.test(d.label) :
+            /^CABLE Output \(/.test(d.label) && d.label.includes("VB-Audio")));
         if (deviceLease !== lease || lease.revoked) return;
         if (cables.length !== 1) throw new Error("cable_missing_or_ambiguous");
         lease.deviceId = cables[0].deviceId;

@@ -5,8 +5,16 @@ mod host;
 mod lifecycle;
 pub mod runtime;
 mod store;
+#[cfg(windows)]
+mod wifi;
+#[cfg(target_os = "macos")]
+#[path = "wifi_macos.rs"]
 mod wifi;
 mod wire;
+#[cfg(windows)]
+mod workstation;
+#[cfg(target_os = "macos")]
+#[path = "workstation_macos.rs"]
 mod workstation;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

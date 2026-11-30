@@ -25,6 +25,7 @@ pub struct Input {
     pub segment: u32,
     pub kind: Kind,
     pub suppress: bool,
+    pub raw_authorization: Option<(u64, u64)>,
 }
 pub struct Live {
     pub identity: Identity,
@@ -50,6 +51,7 @@ pub struct Runtime {
     pub lease: Option<Lease>,
     pub invalidate: u64,
     pub cancelled: bool,
+    pub cancelled_press: Option<Identity>,
     pub route_error: Option<String>,
 }
 
@@ -82,9 +84,12 @@ pub(super) fn dispatch_guarded(
                 false // Tab switching is dispatched directly by the control receiver.
             } else if input.kind == Kind::Cancel {
                 h.runtime
-                    .lease
+                    .live
                     .as_ref()
-                    .is_some_and(|l| l.identity == input.identity)
+                    .map(|l| &l.identity)
+                    .or(h.runtime.cancelled_press.as_ref())
+                    .or_else(|| h.runtime.lease.as_ref().map(|l| &l.identity))
+                    == Some(&input.identity)
             } else if input.kind == Kind::Submit {
                 super::workstation::ready()
                     && h.runtime.selected.as_deref() == Some(&input.identity.device)
@@ -92,10 +97,24 @@ pub(super) fn dispatch_guarded(
                         == Some(&(input.identity.dn.clone(), input.identity.hn.clone()))
             } else {
                 !h.runtime.cancelled
+                    && super::workstation::ready()
                     && h.runtime.live.as_ref().is_some_and(|l| {
                         l.identity == input.identity
                             && input.seq >= input.identity.press
                             && input.segment >= input.identity.press
+                            && input
+                                .raw_authorization
+                                .is_none_or(|(revision, os_generation)| {
+                                    h.runtime.invalidate == revision
+                                        && super::workstation::generation() == os_generation
+                                        && h.runtime.selected.as_deref()
+                                            == Some(input.identity.device.as_str())
+                                        && h.sessions.get(&input.identity.device).is_some_and(
+                                            |(dn, hn)| {
+                                                *dn == input.identity.dn && *hn == input.identity.hn
+                                            },
+                                        )
+                                })
                     })
             }
         });
@@ -103,7 +122,7 @@ pub(super) fn dispatch_guarded(
             return;
         }
         let tracker = &target.state::<crate::PttState>().0;
-        if input.suppress {
+        if input.suppress && input.kind != Kind::Down {
             tracker
                 .device_suppress_send
                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -120,11 +139,22 @@ pub(super) fn dispatch_guarded(
             | Kind::TabHold => {
                 unreachable!()
             }
-            Kind::Down => crate::handle_ptt_event(
-                &target,
-                crate::PttEvent::Down(crate::PttSource::Device),
-                tracker,
-            ),
+            Kind::Down => {
+                let before = tracker.generation.load(std::sync::atomic::Ordering::SeqCst);
+                crate::handle_ptt_event(
+                    &target,
+                    crate::PttEvent::Down(crate::PttSource::Device),
+                    tracker,
+                );
+                if input.suppress
+                    && tracker.generation.load(std::sync::atomic::Ordering::SeqCst) != before
+                {
+                    tracker
+                        .device_suppress_send
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    tracker.clear_deferred_submits();
+                }
+            }
             Kind::Up => crate::handle_ptt_event(
                 &target,
                 crate::PttEvent::Up(crate::PttSource::Device),
@@ -158,7 +188,11 @@ pub(super) fn dispatch_guarded(
                     .load(std::sync::atomic::Ordering::SeqCst)
                     == 0
                 {
-                    fault(&target, "combo_before_start");
+                    if input.raw_authorization.is_none() {
+                        fault(&target, "combo_before_start");
+                    } else if input.kind == Kind::Resume {
+                        crate::resume_unstarted_device_ptt(&target, tracker);
+                    }
                 }
             }
             Kind::FinishNoSend => {
@@ -188,14 +222,17 @@ pub fn prepare_route(app: &AppHandle, tab: usize, generation: usize) -> bool {
     let Ok(mut h) = state.host.lock() else {
         return false;
     };
-    if let Some(l) = &h.runtime.lease {
-        return l.tab == tab && l.generation == generation && l.applied;
-    }
     let Some(live) = &h.runtime.live else {
         return false;
     };
-    if !live.held || live.paused {
+    if !live.held || live.paused || h.runtime.cancelled || !super::workstation::ready() {
         return false;
+    }
+    if let Some(l) = &h.runtime.lease {
+        return l.identity == live.identity
+            && l.tab == tab
+            && l.generation == generation
+            && l.applied;
     }
     let identity = live.identity.clone();
     let route = uuid::Uuid::new_v4().to_string();
@@ -212,8 +249,9 @@ pub fn prepare_route(app: &AppHandle, tab: usize, generation: usize) -> bool {
     drop(h);
     if let Some(w) = crate::get_tab_webview(app, tab) {
         let encoded = serde_json::to_string(&route).unwrap();
+        let macos = cfg!(target_os = "macos");
         if w.eval(&format!(
-            "window.__GPT_WRAPPER_MIC_ROUTE__?.installDictationLease({encoded});"
+            "window.__GPT_WRAPPER_MIC_ROUTE__?.installDictationLease({encoded}, {macos});"
         ))
         .is_ok()
         {
@@ -242,6 +280,8 @@ pub fn route_ready(app: &AppHandle, tab: usize) -> Option<bool> {
     let h = state.host.lock().ok()?;
     h.runtime.lease.as_ref().filter(|l| l.tab == tab).map(|l| {
         l.applied
+            && !h.runtime.cancelled
+            && super::workstation::ready()
             && h.runtime
                 .live
                 .as_ref()

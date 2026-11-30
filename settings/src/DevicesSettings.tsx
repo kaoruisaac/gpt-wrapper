@@ -14,15 +14,15 @@ type Confirm = { title: string; description: string; confirmLabel: string; dange
 const stepNames = ["BLE 搜尋", "實體確認", "Wi-Fi 設定", "Host 驗證", "配對完成"];
 const stages: Record<Stage, string> = {
   search: "搜尋附近可配對的 ESP32", securing: "建立安全 BLE 連線", identify: "確認正確的 ESP32 裝置",
-  wifi: "設定 ESP32 的 2.4 GHz Wi-Fi", connecting: "連接 Wi-Fi", discovering: "尋找 Windows Host",
-  authenticating: "驗證 Windows Host", preparing: "儲存配對資料", committing: "確認雙端 COMMIT",
+  wifi: "設定 ESP32 的 2.4 GHz Wi-Fi", connecting: "連接 Wi-Fi", discovering: "尋找電腦",
+  authenticating: "驗證電腦", preparing: "儲存配對資料", committing: "確認雙端 COMMIT",
   waiting_wifi_only: "確認 BLE 已關閉", done: "ESP32 配對完成", canceling: "安全取消配對中",
   canceled: "已取消", error: "配對未完成", requires_reset: "需要實體重置裝置",
 };
 function errorText(reason?: string | DeviceError) {
   if (!reason) return "";
   if (typeof reason === "string") return reason;
-  if (reason.code === "E09") return "E09：找不到 Windows Host，可重新搜尋。";
+  if (reason.code === "E09") return "E09：找不到電腦，可重新搜尋。";
   if (reason.code === "E08") return "E08：Wi-Fi 連線失敗（" + reason.stage + " / " + reason.reason + "），請確認網路及密碼。";
   if (reason.code === "E12") return "E12：Host 驗證失敗（" + reason.stage + " / " + reason.reason + "）。";
   if (reason.code === "E07") return "E07：實體確認逾時，可重新確認。";
@@ -68,7 +68,7 @@ export default function DevicesSettings() {
   const isAudioReady = () => snapshot()?.audio === "Ready";
   const isReceiverReady = () => snapshot()?.receiver === "Ready";
   const isOpen = () => !!wizard() && wizard()?.stage !== "canceled";
-  // macOS v1 has no ESP32 backend: the host reports unsupported_platform and
+  // Platforms without an ESP32 backend report unsupported_platform and
   // the page must not offer pairing, receiver retries or fake device states.
   const unsupported = () => snapshot()?.receiver === "unsupported_platform";
   const refresh = async () => {
@@ -129,7 +129,7 @@ export default function DevicesSettings() {
     setPassword("");
     void act("configure_wifi", args);
   };
-  const windowsWifi = async (readPassword: boolean) => {
+  const hostWifi = async (readPassword: boolean) => {
     if (!wizard() || busy() || !snapshot()) return;
     const selected = wizard()?.networks.find(n => n.ssidHex === network());
     const ssidHex = selected?.ssidHex ?? Array.from(new TextEncoder().encode(ssid()), b => b.toString(16).padStart(2, "0")).join("");
@@ -142,8 +142,8 @@ export default function DevicesSettings() {
       if (readPassword) setPassword(result?.password ?? "");
       else if (result?.name) {
         setNetwork(""); setSsid(result.name);
-        setMessage("已填入 Windows 目前網路，請確認 ESP32 可使用對應的 2.4 GHz 網路。");
-      } else setMessage("沒有可推薦的 Windows Wi-Fi，請選擇 ESP32 掃描結果或手動輸入。");
+        setMessage("已填入電腦目前的網路，請確認 ESP32 可使用對應的 2.4 GHz 網路。");
+      } else setMessage("沒有可推薦的 Wi-Fi，請選擇 ESP32 掃描結果或手動輸入。");
     } catch { setMessage(readPassword ? "無法讀取已存密碼，請手動輸入。" : "無法讀取目前網路，請手動選擇。"); }
     finally { setBusy(false); }
   };
@@ -218,7 +218,7 @@ export default function DevicesSettings() {
               }}>改名</button>
               <button class="devices-btn sm danger" disabled={busy()} onClick={() => requestConfirm({
                 title: "Forget " + device.name + "？",
-                description: "這只會刪除此 Windows 使用者的本機配對紀錄，不會清除 ESP32 本體的 Host 綁定。重新配對前，請在 ESP32 上同按 PTT 與 Submit 5 秒重置。",
+                description: "這只會刪除此使用者的本機配對紀錄，不會清除 ESP32 本體的 Host 綁定。重新配對前，請在 ESP32 上同按 PTT 與 Submit 5 秒重置。",
                 confirmLabel: "Forget", danger: true, action: () => void act("forget", { id: device.id, confirmed: true }),
               })}>Forget</button>
             </div>
@@ -239,7 +239,7 @@ export default function DevicesSettings() {
     <div class="devices-section-title"><h2>Audio Bridge</h2><small>VB-CABLE · 由使用者自行安裝</small></div>
     <section class="devices-card devices-bridge">
       <div class="devices-bridge-head">
-        <div><h3>VB-CABLE / CABLE Output</h3><p class="devices-sub">ESP32 PTT 聽寫使用此音源；一般麥克風與 Voice Mode 保留原有設定。</p></div>
+        <div><h3>VB-CABLE</h3><p class="devices-sub">ESP32 PTT 聽寫使用此音源；一般麥克風與 Voice Mode 保留原有設定。</p></div>
         <span class="devices-badge" classList={{ ok: isAudioReady(), warn: !isAudioReady() }}>● {isAudioReady() ? "Audio Ready" : "Audio Error"}</span>
       </div>
       <div class="devices-bridge-content">
@@ -270,7 +270,7 @@ export default function DevicesSettings() {
             <Show when={wizard()?.stage === "search"}>
               <p class="devices-sub">僅列出目前處於 BLE 配網廣播狀態的裝置。請確認 ESP32 已通電。</p>
               <div class="devices-options"><For each={wizard()?.targets}>{target => <label class="devices-option" classList={{ chosen: chosenTarget() === target.id }}><input type="radio" name="devices-target" checked={chosenTarget() === target.id} onChange={() => setChosenTarget(target.id)} /><div><strong>{target.name}</strong><div class="devices-option-sub">唯一識別尾碼 #{target.id.slice(-6)} · BLE 可搜尋</div></div></label>}</For></div>
-              <Show when={!wizard()?.targets.length}><div class="devices-callout">尚未搜尋到裝置，請確認 Windows Bluetooth 已開啟，並讓 ESP32 進入 BLE 配網模式。</div></Show>
+              <Show when={!wizard()?.targets.length}><div class="devices-callout">尚未搜尋到裝置，請確認電腦的藍牙已開啟，並讓 ESP32 進入 BLE 配網模式。</div></Show>
               <button class="devices-btn" disabled={busy()} onClick={() => void act("scan")}>↻ 重新搜尋</button>
             </Show>
             <Show when={wizard()?.stage === "securing"}><div class="devices-holdbox"><div class="devices-hold-symbol">◎</div><p>正在建立加密 BLE 連線，請保持裝置通電。</p></div></Show>
@@ -279,16 +279,16 @@ export default function DevicesSettings() {
               <div class="devices-holdbox"><div class="devices-hold-symbol">◎</div><h3>等待實體確認</h3><p class="devices-sub">這次 PTT 不會開始 ChatGPT / Claude 聽寫或收音；確認結果會自動更新。</p><button class="devices-btn" disabled={busy()} onClick={() => void act("identify")}>重新讓 LED 閃爍</button></div>
             </Show>
             <Show when={wizard()?.stage === "wifi"}>
-              <p class="devices-sub">Windows 可連接 5 GHz 或 Ethernet；請為 ESP32 選擇能與 Windows 互通的 2.4 GHz 網路。</p>
+              <p class="devices-sub">電腦可連接 5 GHz 或乙太網路。請為 ESP32 選擇能與這台電腦互通的 2.4 GHz 網路。</p>
               <div class="devices-inline-actions devices-wifi-tools">
                 <button class="devices-btn" disabled={busy()} onClick={() => void act("scan_wifi")}>↻ 掃描 2.4 GHz 網路</button>
-                <button class="devices-btn" disabled={busy()} onClick={() => void windowsWifi(false)}>使用 Windows 目前網路作為候選</button>
+                <button class="devices-btn" disabled={busy()} onClick={() => void hostWifi(false)}>使用電腦目前的網路作為候選</button>
               </div>
               <div class="devices-field"><label for="devices-wifi">Wi-Fi 網路</label><select id="devices-wifi" value={network()} onChange={e => { setNetwork(e.currentTarget.value); setPassword(""); }}><option value="">手動輸入／隱藏 SSID</option><For each={wizard()?.networks}>{n => <option value={n.ssidHex} disabled={!n.supported}>{n.name} · CH{n.channel}{n.supported ? "" : "（不支援的安全型態）"}</option>}</For></select><div class="devices-hint">網路清單由 ESP32 的 2.4 GHz Scan 提供。</div></div>
               <Show when={!network()}><div class="devices-field"><label for="devices-ssid">SSID</label><input id="devices-ssid" maxlength={32} autocomplete="off" value={ssid()} onInput={e => setSsid(e.currentTarget.value)} /></div></Show>
               <div class="devices-field"><label for="devices-password">Wi-Fi 密碼</label><input id="devices-password" type="password" autocomplete="off" maxlength={64} value={password()} onInput={e => setPassword(e.currentTarget.value)} /></div>
-              <label class="devices-check"><input type="checkbox" checked={readConsent()} onChange={e => setReadConsent(e.currentTarget.checked)} />同意本次嘗試讀取 Windows 已儲存的 Wi-Fi 密碼</label>
-              <button class="devices-btn" disabled={busy() || !readConsent() || !(network() || ssid())} onClick={() => void windowsWifi(true)}>嘗試讀取已存密碼</button>
+              <label class="devices-check"><input type="checkbox" checked={readConsent()} onChange={e => setReadConsent(e.currentTarget.checked)} />同意本次嘗試讀取電腦已儲存的 Wi-Fi 密碼</label>
+              <button class="devices-btn" disabled={busy() || !readConsent() || !(network() || ssid())} onClick={() => void hostWifi(true)}>嘗試讀取已存密碼</button>
               <label class="devices-check"><input type="checkbox" checked={consent()} onChange={e => setConsent(e.currentTarget.checked)} />同意將本次 Wi-Fi 設定透過加密 BLE 傳送給選定裝置</label>
             </Show>
             <Show when={["connecting", "discovering", "authenticating", "preparing", "committing", "waiting_wifi_only", "error", "requires_reset", "canceling"].includes(wizard()?.stage ?? "")}>

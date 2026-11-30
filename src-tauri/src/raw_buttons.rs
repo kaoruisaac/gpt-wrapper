@@ -6,7 +6,7 @@ use std::{
 
 const WINDOW: u64 = 100;
 const LONG: u64 = 400;
-const DELIVERY: Duration = Duration::from_millis(1200);
+pub const DELIVERY: Duration = Duration::from_millis(1200);
 const WATCHDOG: Duration = Duration::from_secs(10);
 const BUFFER: usize = 64;
 
@@ -48,6 +48,32 @@ pub enum Action {
     Create,
     Close,
     Hide,
+    ToggleProvider,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Context {
+    pub seq: u32,
+    pub press: u32,
+    pub talking: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    evidence: Evidence,
+    context: Context,
+    received: Instant,
+    generation: u64,
+}
+
+#[derive(Default)]
+pub struct Decision {
+    pub actions: Vec<(Action, Context)>,
+    pub ptt_ready: Option<(Context, Instant)>,
+    pub triple: bool,
+    pub last_begin: Option<u32>,
+    pub latest: Option<Context>,
+    pub ordinary_barrier: Option<u32>,
 }
 #[derive(Default)]
 enum Phase {
@@ -69,11 +95,56 @@ struct Gesture {
     phase: Phase,
     mask: u8,
     began: Option<Instant>,
+    first: Option<(u64, Instant)>,
+    triple: bool,
+    rearm: bool,
 }
 impl Gesture {
     fn cancel(&mut self) {
         self.phase = Phase::Drain;
         self.began = None;
+        self.first = None;
+        self.triple = false;
+        self.rearm = false;
+    }
+
+    fn arbitrate(
+        &mut self,
+        t: u64,
+        mask: u8,
+        now: Instant,
+        seq: u32,
+        result: &mut Decision,
+    ) -> bool {
+        let keys = mask & 7;
+        let previous = self.mask & 7;
+        if self.triple {
+            result.triple = true;
+            if mask == 0 {
+                self.triple = false;
+                self.first = None;
+                self.rearm = true;
+                return true;
+            }
+            if previous == 0 && keys != 0 {
+                self.cancel();
+            }
+            return false;
+        }
+        if keys == 0 {
+            if previous != 0 {
+                self.first = None;
+            }
+            self.rearm |= mask == 0;
+        } else if self.rearm && (previous == 0 || previous & keys == 0) {
+            self.first = Some((t, now));
+            result.last_begin = Some(seq);
+        }
+        if keys == 7 && mask & 8 != 0 && self.first.is_some_and(|(first, _)| t - first <= WINDOW) {
+            self.triple = true;
+            result.triple = true;
+        }
+        false
     }
     fn advance(&mut self, t: u64, out: &mut Vec<Action>) {
         match &mut self.phase {
@@ -99,7 +170,8 @@ impl Gesture {
         let mut out = vec![];
         if mask & 9 != 0 {
             self.mask = mask;
-            self.cancel();
+            self.phase = Phase::Drain;
+            self.began = None;
             return out;
         }
         let keys = mask & 6;
@@ -201,8 +273,8 @@ pub struct Stream {
     time: u32,
     elapsed: u64,
     anchor: Option<Instant>,
-    edges: BTreeMap<u32, (Evidence, Instant)>,
-    snapshot: Option<(Evidence, Instant)>,
+    edges: BTreeMap<u32, Sample>,
+    snapshot: Option<Sample>,
     gap: Option<Instant>,
     // Rotates the UI authorization token on every safety cancellation.
     pub generation: u64,
@@ -217,7 +289,9 @@ impl Stream {
         if self
             .gesture
             .began
-            .is_some_and(|t| now.saturating_duration_since(t) >= WATCHDOG)
+            .into_iter()
+            .chain(self.gesture.first.map(|(_, at)| at))
+            .any(|t| now.saturating_duration_since(t) >= WATCHDOG)
         {
             self.cancel();
         }
@@ -243,34 +317,83 @@ impl Stream {
         self.gesture.cancel();
         if e.mask == 0 {
             self.gesture.phase = Phase::Idle;
+            self.gesture.rearm = true;
         }
     }
-    fn apply(&mut self, e: Evidence, at: Instant, now: Instant) -> Vec<Action> {
+    fn apply(&mut self, sample: Sample, now: Instant, result: &mut Decision) {
+        let Sample {
+            evidence: e,
+            context,
+            received,
+            generation,
+        } = sample;
         let delta = e.time.wrapping_sub(self.time);
         let elapsed = self.elapsed + u64::from(delta);
         let host = now
             .saturating_duration_since(self.anchor.unwrap())
             .as_millis();
         if delta > 1200
-            || now.saturating_duration_since(at) >= DELIVERY
+            || now.saturating_duration_since(received) >= DELIVERY
             || u128::from(elapsed).abs_diff(host) > 1200
             || (!e.edge && e.mask != self.gesture.mask)
             || (e.edge && e.mask == self.gesture.mask)
         {
             self.cancel();
             self.desynchronized = true;
-            return vec![];
+            return;
         }
         self.time = e.time;
         self.elapsed = elapsed;
+        if generation != self.generation {
+            self.gesture.mask = e.mask;
+            self.gesture.cancel();
+            *result = Decision::default();
+            return;
+        }
         let expired = match self.gesture.phase {
             Phase::Single { down, .. } | Phase::Combo { down, .. } => elapsed - down >= 10000,
             _ => false,
         };
-        if e.mask & 9 != 0 || expired {
+        if expired
+            || self
+                .gesture
+                .first
+                .is_some_and(|(first, _)| elapsed - first >= 10000)
+        {
             self.cancel();
         }
-        let actions = self.gesture.sample(elapsed, e.mask, e.edge, now);
+        let toggle = self
+            .gesture
+            .arbitrate(elapsed, e.mask, received, context.seq, result);
+        result.latest = Some(context);
+        result.ptt_ready = None;
+        if e.mask & 9 != 0 {
+            result.ordinary_barrier = Some(context.seq);
+        }
+        if self.gesture.triple || toggle {
+            self.gesture.phase = if toggle { Phase::Idle } else { Phase::Drain };
+            self.gesture.began = None;
+            self.gesture.mask = e.mask;
+            if toggle {
+                result.actions.push((Action::ToggleProvider, context));
+            }
+        } else {
+            if context.talking
+                && e.mask & 11 == 9
+                && self
+                    .gesture
+                    .first
+                    .is_some_and(|(first, _)| elapsed - first > WINDOW)
+            {
+                result.ptt_ready = Some((context, received));
+            }
+            result.actions.extend(
+                self.gesture
+                    .sample(elapsed, e.mask, e.edge, now)
+                    .into_iter()
+                    .map(|action| (action, context)),
+            );
+        }
         // Refresh the clock anchor only at a proven all-released boundary.
         // This bounds oscillator drift over long idle sessions, without moving
         // the timestamp origin or thresholds of an active gesture.
@@ -278,17 +401,37 @@ impl Stream {
             self.elapsed = 0;
             self.anchor = Some(now);
         }
-        actions
     }
-    pub fn input(&mut self, e: Evidence, now: Instant, allowed: bool) -> Vec<Action> {
+    #[cfg(test)]
+    fn input(&mut self, e: Evidence, now: Instant, allowed: bool) -> Vec<Action> {
+        self.input_context(e, Context::default(), now, allowed)
+            .actions
+            .into_iter()
+            .map(|(action, _)| action)
+            .collect()
+    }
+
+    pub fn input_context(
+        &mut self,
+        e: Evidence,
+        context: Context,
+        now: Instant,
+        allowed: bool,
+    ) -> Decision {
         let generation = self.generation;
         self.tick(now);
         if self.desynchronized {
-            return vec![];
+            return Decision::default();
         }
         if !allowed {
             self.cancel();
         }
+        let sample = Sample {
+            evidence: e,
+            context,
+            received: now,
+            generation,
+        };
         if self.water.is_none() {
             // Only the initial watermark-zero snapshot establishes session origin.
             // If lost, wait boundedly and resync without replaying startup input.
@@ -297,47 +440,49 @@ impl Stream {
             } else {
                 self.gap.get_or_insert(now);
                 if !e.edge {
-                    self.snapshot = Some((e, now));
+                    self.snapshot = Some(sample);
                 } else if self.edges.len() < BUFFER {
-                    self.edges.entry(e.water).or_insert((e, now));
+                    self.edges.entry(e.water).or_insert(sample);
                 }
-                return vec![];
+                return Decision::default();
             }
         }
         let water = self.water.unwrap();
         if e.water < water || (e.edge && e.water == water) {
-            return vec![];
+            return Decision::default();
         }
         if e.edge {
             if self.edges.len() >= BUFFER {
                 self.cancel();
                 self.desynchronized = true;
-                return vec![];
+                return Decision::default();
             }
-            self.edges.entry(e.water).or_insert((e, now));
+            self.edges.entry(e.water).or_insert(sample);
         } else if e.time.wrapping_sub(self.time) < 0x8000_0000
-            && self.snapshot.is_none_or(|(s, _)| {
+            && self.snapshot.is_none_or(|sample| {
+                let s = sample.evidence;
                 e.water > s.water
                     || (e.water == s.water && e.time.wrapping_sub(s.time) < 0x8000_0000)
             })
         {
-            self.snapshot = Some((e, now));
+            self.snapshot = Some(sample);
         }
-        let mut out = vec![];
-        while let Some((edge, at)) = self.edges.remove(&(self.water.unwrap() + 1)) {
-            self.water = Some(edge.water);
-            out.extend(self.apply(edge, at, now));
+        let mut out = Decision::default();
+        while let Some(edge) = self.edges.remove(&(self.water.unwrap() + 1)) {
+            self.water = Some(edge.evidence.water);
+            self.apply(edge, now, &mut out);
             if self.desynchronized {
                 break;
             }
         }
         if self
             .snapshot
-            .is_some_and(|(s, _)| s.water <= self.water.unwrap())
+            .is_some_and(|s| s.evidence.water <= self.water.unwrap())
         {
-            let (s, at) = self.snapshot.take().unwrap();
+            let sample = self.snapshot.take().unwrap();
+            let s = sample.evidence;
             if s.water == self.water.unwrap() && s.time.wrapping_sub(self.time) < 0x8000_0000 {
-                out.extend(self.apply(s, at, now));
+                self.apply(sample, now, &mut out);
             }
         }
         if !self.edges.is_empty() || self.snapshot.is_some() {
@@ -347,12 +492,15 @@ impl Stream {
         }
         if !allowed {
             self.cancel();
-            out.clear();
         }
         if generation != self.generation {
-            out.clear();
+            return Decision::default();
         }
         out
+    }
+
+    pub fn triple_pending(&self) -> bool {
+        self.gesture.triple
     }
 }
 
@@ -807,5 +955,101 @@ mod tests {
         assert_ne!(f.s.generation, generation);
         assert!(!f.s.desynchronized);
         assert!(matches!(f.s.gesture.phase, Phase::Drain));
+    }
+
+    #[test]
+    fn triple_orders_and_inclusive_boundaries_toggle_once_after_release() {
+        const ORDERS: [[u8; 3]; 6] = [
+            [1, 2, 4],
+            [1, 4, 2],
+            [2, 1, 4],
+            [2, 4, 1],
+            [4, 1, 2],
+            [4, 2, 1],
+        ];
+        fn mask(keys: u8) -> u8 {
+            keys | (u8::from(keys & 1 != 0) << 3)
+        }
+        for gap in [0, 99, 100, 101] {
+            for order in ORDERS {
+                for release in ORDERS {
+                    let mut f = F::new();
+                    let mut keys = 0;
+                    for (i, key) in order.into_iter().enumerate() {
+                        keys |= key;
+                        assert!(f
+                            .edge(20 + if i == 2 { gap } else { 0 }, mask(keys))
+                            .is_empty());
+                    }
+                    for time in (150..=4000).step_by(25) {
+                        assert!(f.state(time, 15).is_empty());
+                    }
+                    let released = keys ^ release[0];
+                    assert!(f.edge(4010, mask(released)).is_empty());
+                    assert!(f.edge(4020, 15).is_empty());
+                    for (i, key) in release.into_iter().enumerate() {
+                        keys ^= key;
+                        let expected = if i == 2 && gap <= 100 {
+                            vec![Action::ToggleProvider]
+                        } else {
+                            vec![]
+                        };
+                        assert_eq!(f.edge(4030 + i as u32, mask(keys)), expected);
+                    }
+                    assert!(f.state(4050, 0).is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn triple_atomic_inhibit_before_debounce_and_reordered_release() {
+        let mut f = F::new();
+        assert!(f.edge(10, 8).is_empty());
+        for time in [50, 100, 150] {
+            assert!(f.state(time, 8).is_empty());
+        }
+        assert!(f.send(true, 3, 200, 0, 210).is_empty());
+        assert!(f.send(false, 3, 225, 0, 225).is_empty());
+        assert_eq!(f.send(true, 2, 175, 15, 240), vec![Action::ToggleProvider]);
+        assert!(f.send(true, 3, 200, 0, 250).is_empty());
+    }
+
+    #[test]
+    fn reordered_edge_received_without_permission_does_not_replay_on_recovery() {
+        let mut f = F::new();
+        assert!(f
+            .s
+            .input(
+                Evidence {
+                    edge: true,
+                    water: 2,
+                    time: 20,
+                    mask: 15
+                },
+                f.host + Duration::from_millis(20),
+                false
+            )
+            .is_empty());
+        assert!(f.send(true, 1, 10, 8, 21).is_empty());
+        assert!(f.send(true, 3, 30, 0, 30).is_empty());
+        assert!(f.send(true, 4, 40, 15, 40).is_empty());
+        assert_eq!(f.send(true, 5, 50, 0, 50), vec![Action::ToggleProvider]);
+    }
+
+    #[test]
+    fn triple_cancellation_and_non_overlapping_keys_drain_safely() {
+        let mut f = F::new();
+        f.edge(10, 15);
+        f.s.cancel();
+        assert!(f.edge(20, 11).is_empty());
+        assert!(f.edge(21, 15).is_empty());
+        assert!(f.edge(22, 0).is_empty());
+        assert!(f.edge(30, 2).is_empty());
+        assert!(f.edge(40, 10).is_empty()); // raw PTT, but its debounced bit is clear
+        assert!(f.edge(50, 13).is_empty()); // PTT + Switch after Submit was released
+        assert!(f.edge(60, 0).is_empty());
+        assert!(f.edge(70, 15).is_empty());
+        assert_eq!(f.edge(80, 0), vec![Action::ToggleProvider]);
     }
 }

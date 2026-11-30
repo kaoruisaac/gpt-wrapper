@@ -203,9 +203,11 @@ pub struct Controls {
     pub switch_down_seq: Option<u32>,
     tab_active: Option<(u32, u32)>,
     tab_started: Option<Instant>,
+    raw_buttons: bool,
 }
 impl Controls {
     pub fn select_raw_buttons(&mut self) {
+        self.raw_buttons = true;
         self.switch_down_seq = None;
         self.tab_active = None;
         self.tab_started = None;
@@ -376,6 +378,7 @@ impl Controls {
         }
         let mut out = switch_cancel;
         let previous = self.latest.replace(f.clone());
+        let previous_barrier = self.barrier;
         if f.suppress {
             self.barrier = self.barrier.max(f.combo);
         }
@@ -402,6 +405,21 @@ impl Controls {
                     Kind::Up
                 });
                 self.active = 0;
+            }
+        } else if self.raw_buttons
+            && self.active == 0
+            && f.combo > 0
+            && f.press > self.consumed_press
+            && f.press > previous_barrier
+            && matches!(f.mode.as_str(), "COMBO" | "TALK")
+        {
+            // The raw stream still has to authorize this press before UI/audio
+            // can start. The authenticated combo can repair a lost early DOWN.
+            self.consumed_press = f.press;
+            if self.armed && dictation {
+                self.active = f.press;
+                self.armed = false;
+                out.push(Kind::Down);
             }
         } else if f.mode == "COMBO" {
             if self.active != 0 {

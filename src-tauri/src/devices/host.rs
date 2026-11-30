@@ -6,7 +6,7 @@ use super::{
     wire::*,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::{SocketAddr, UdpSocket},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -56,12 +56,165 @@ struct Peer {
     switch_tab_session: Option<Arc<()>>,
     raw_capable: bool,
     raw_barrier: u32,
+    raw_permission: Option<Instant>,
+    raw_grants: VecDeque<(String, Instant, bool)>,
+    provider_gesture: Option<Arc<()>>,
+    provider_epoch: Option<u64>,
+    pending_ptt: Option<(u32, Instant, u64)>,
+    raw_ptt_proof: Option<(crate::raw_buttons::Context, Instant)>,
     raw: crate::raw_buttons::Stream,
     codec: Option<Codec>,
     invalid_frames: u64,
     bad_tags: u64,
 }
 impl Peer {
+    fn submit_permission(&self, now: Instant) -> bool {
+        self.raw_permission
+            .is_some_and(|sent| now.saturating_duration_since(sent) < crate::raw_buttons::DELIVERY)
+    }
+
+    fn clear_raw_work(&mut self) {
+        self.switch_tab_session = None;
+        self.provider_gesture = None;
+        self.provider_epoch = None;
+        self.pending_ptt = None;
+        self.raw_ptt_proof = None;
+    }
+
+    fn release_raw_ptt(&mut self, now: Instant, allowed: bool) -> Option<Frame> {
+        let (press, started, generation) = self.pending_ptt?;
+        if !allowed
+            || generation != self.raw.generation
+            || now.saturating_duration_since(started) >= crate::raw_buttons::DELIVERY
+        {
+            self.pending_ptt = None;
+            return None;
+        }
+        let (proof, received) = self.raw_ptt_proof?;
+        let latest = self.controls.latest.as_ref()?;
+        if proof.press != press
+            || proof.seq < latest.segment
+            || proof.seq < latest.combo
+            || now.saturating_duration_since(received) >= crate::raw_buttons::DELIVERY
+            || self.controls.active != press
+            || latest.mode != "TALK"
+            || !latest.ptt
+            || latest.submit
+        {
+            return None;
+        }
+        self.pending_ptt = None;
+        Some(latest.clone())
+    }
+
+    fn apply_raw(
+        &mut self,
+        frame: &Frame,
+        raw: crate::raw_buttons::Evidence,
+        now: Instant,
+        allowed: bool,
+    ) -> crate::raw_buttons::Decision {
+        let generation = self.raw.generation;
+        let decision = self.raw.input_context(
+            raw,
+            crate::raw_buttons::Context {
+                seq: frame.seq,
+                press: frame.press,
+                talking: frame.mode == "TALK" && frame.ptt && !frame.submit,
+            },
+            now,
+            allowed,
+        );
+        if generation != self.raw.generation {
+            self.clear_raw_work();
+        }
+        if let Some(seq) = decision
+            .ordinary_barrier
+            .filter(|seq| *seq > self.raw_barrier)
+        {
+            self.raw_barrier = seq;
+            self.switch_tab_session = None;
+        }
+        if decision.triple {
+            self.pending_ptt = None;
+            self.switch_tab_session = None;
+        }
+        if decision.latest.is_some() {
+            self.raw_ptt_proof = decision.ptt_ready;
+        }
+        decision
+    }
+
+    fn defer_raw_ptt(&mut self, frame: &Frame, now: Instant) {
+        if !self.raw.triple_pending() {
+            self.pending_ptt = Some((frame.press, now, self.raw.generation));
+        }
+    }
+
+    fn dispatch_runtime(
+        &self,
+        app: &AppHandle,
+        shared: &Arc<Mutex<HostState>>,
+        frame: &Frame,
+        kind: Kind,
+        authorization: (u64, u64),
+    ) -> Result<(), String> {
+        let identity = Identity {
+            device: self.record.device.clone(),
+            pair_id: self.record.pair_id.clone(),
+            dn: self.dn.clone(),
+            hn: self.hn.clone(),
+            press: frame.press,
+        };
+        let mut h = shared.lock().map_err(|_| "host_lock")?;
+        if kind == Kind::Down {
+            h.runtime.cancelled = false;
+            h.runtime.cancelled_press = None;
+            h.runtime.route_error = None;
+            h.runtime.live = Some(Live {
+                identity: identity.clone(),
+                segment: frame.segment,
+                held: true,
+                paused: false,
+                suppress: frame.suppress,
+            });
+        }
+        let mut event_identity = identity;
+        if let Some(l) = h.runtime.live.as_mut() {
+            if l.identity == event_identity
+                || (!self.raw_capable && l.identity.device == self.record.device)
+                || (kind == Kind::Cancel
+                    && l.identity.device == self.record.device
+                    && l.identity.dn == self.dn
+                    && l.identity.hn == self.hn)
+            {
+                event_identity = l.identity.clone();
+                l.suppress |= frame.suppress;
+                l.segment = frame.segment;
+                if matches!(kind, Kind::Up | Kind::FinishNoSend | Kind::Cancel) {
+                    l.held = false;
+                }
+                l.paused = frame.mode == "COMBO";
+            }
+        }
+        if kind != Kind::Submit {
+            runtime::close_bridge(&h.bridge);
+        }
+        drop(h);
+        runtime::dispatch(
+            app,
+            Input {
+                identity: event_identity,
+                seq: frame.seq,
+                segment: frame.segment,
+                kind,
+                suppress: frame.suppress,
+                raw_authorization: self.raw_capable.then_some(authorization),
+            },
+        );
+        Ok(())
+    }
+
     fn runtime_allowed(&self, records: &HashMap<String, Record>) -> bool {
         self.authenticated
             && self.wifi_only
@@ -120,6 +273,7 @@ impl SwitchTabDispatch {
         shared: &Arc<Mutex<HostState>>,
         action: crate::raw_buttons::Action,
         input: Input,
+        provider: Option<(u64, Instant)>,
     ) {
         let shared = Arc::clone(shared);
         let validator: crate::switch_tabs_gesture::Validator = Arc::new(move || {
@@ -156,6 +310,15 @@ impl SwitchTabDispatch {
                     }
                 }
                 Action::Submit => unreachable!(),
+                Action::ToggleProvider => {
+                    if let Some((epoch, _)) =
+                        provider.filter(|(_, expires)| Instant::now() < *expires)
+                    {
+                        if let Err(error) = crate::toggle_device_provider(&target, epoch) {
+                            eprintln!("[gpt-wrapper] provider button action failed: {error}");
+                        }
+                    }
+                }
             }
         });
     }
@@ -307,12 +470,13 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
         .map_err(|_| "audio_lock")?
         .ready();
     while !stop.load(Ordering::SeqCst) {
+        let current_os_generation = super::workstation::generation();
         let unlocked = super::workstation::ready();
         let (changed, audio_ready) = {
             let h = shared.lock().map_err(|_| "host_lock")?;
             let ready = h.bridge.lock().map_err(|_| "audio_lock")?.ready();
             (
-                super::workstation::generation() != os_generation
+                current_os_generation != os_generation
                     || h.runtime.invalidate != revision
                     || h.runtime.selected != selected
                     || (was_unlocked && !unlocked)
@@ -324,7 +488,7 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
         if changed {
             if let Ok(h) = shared.lock() {
                 eprintln!("[esp32-receiver] invalidate os={} revision={} selection={} locked={} audio_lost={} audio_stalled={} route_fault={}",
-                    super::workstation::generation() != os_generation,
+                    current_os_generation != os_generation,
                     h.runtime.invalidate != revision, h.runtime.selected != selected,
                     was_unlocked && !unlocked, was_audio && !audio_ready,
                     h.bridge.lock().is_ok_and(|b| b.audio_stalled()),
@@ -340,7 +504,7 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
             revoke_permissions(&control, &mut peers);
             crate::switch_tabs_gesture::cancel_device(app);
             crate::tab_combo_gesture::cancel_all(app);
-            let notify = super::workstation::generation() != os_generation
+            let notify = current_os_generation != os_generation
                 || (was_unlocked && !unlocked)
                 || (was_audio && !audio_ready)
                 || shared.lock().is_ok_and(|h| h.runtime.route_error.is_some());
@@ -350,7 +514,7 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
             revision = h.runtime.invalidate;
             selected = h.runtime.selected.clone();
         }
-        os_generation = super::workstation::generation();
+        os_generation = current_os_generation;
         was_unlocked = unlocked;
         was_audio = audio_ready;
         let records = shared.lock().map_err(|_| "host_lock")?.records.clone();
@@ -358,7 +522,20 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
             let generation = peer.raw.generation;
             peer.raw.tick(Instant::now());
             if generation != peer.raw.generation {
-                peer.switch_tab_session = None;
+                peer.clear_raw_work();
+            }
+            if peer.raw_capable
+                && !peer.submit_permission(Instant::now())
+                && peer.raw_permission.take().is_some()
+            {
+                peer.raw.cancel();
+                peer.clear_raw_work();
+            }
+            if peer
+                .pending_ptt
+                .is_some_and(|(_, at, _)| at.elapsed() >= crate::raw_buttons::DELIVERY)
+            {
+                peer.pending_ptt = None;
             }
             if peer.controls.expire_tab(Instant::now()) {
                 peer.switch_tab_session = None;
@@ -450,6 +627,12 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                             switch_tab_session: None,
                             raw_capable: false,
                             raw_barrier: 0,
+                            raw_permission: None,
+                            raw_grants: VecDeque::new(),
+                            provider_gesture: None,
+                            provider_epoch: None,
+                            pending_ptt: None,
+                            raw_ptt_proof: None,
                             raw: crate::raw_buttons::Stream::default(),
                             codec: None,
                             invalid_frames: 0,
@@ -505,7 +688,7 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                         p.wifi_only = true;
                     } else if fields[5] == "B" {
                         p.wifi_only = false;
-                        p.switch_tab_session = None;
+                        p.clear_raw_work();
                         p.raw.cancel();
                         p.raw.desynchronized = p.raw_capable;
                         let mut h = shared.lock().map_err(|_| "host_lock")?;
@@ -535,7 +718,7 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                         )
                     {
                         p.phase.clear();
-                        p.switch_tab_session = None;
+                        p.clear_raw_work();
                         p.raw.cancel();
                         p.raw.desynchronized = p.raw_capable;
                         let mut h = shared.lock().map_err(|_| "host_lock")?;
@@ -579,6 +762,24 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                     let _ =
                         control.send_to(sign(&p.record.key, &echo.join("|")).as_bytes(), source);
                 }
+                ("X1", "K", 12) if p.authenticated => {
+                    let acknowledged = fields[2..].join("|");
+                    if let Some(index) = p
+                        .raw_grants
+                        .iter()
+                        .position(|(grant, _, _)| *grant == acknowledged)
+                    {
+                        let (_, at, allowed) = p.raw_grants[index];
+                        p.raw_grants.drain(..=index);
+                        if allowed && at.elapsed() < crate::raw_buttons::DELIVERY {
+                            p.raw_permission = Some(at);
+                        } else {
+                            p.raw_permission = None;
+                            p.raw.cancel();
+                            p.clear_raw_work();
+                        }
+                    }
+                }
                 ("X1", "E", 14) if p.authenticated && !p.phase.is_empty() => {
                     let Some(frame) = Frame::parse(&fields) else {
                         p.invalid_frames = p.invalid_frames.saturating_add(1);
@@ -609,7 +810,12 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                         p.seq = frame.seq;
                         p.last_state = Instant::now();
                         if frame.mode == "RESETTING" {
-                            p.switch_tab_session = None;
+                            p.raw.cancel();
+                            p.clear_raw_work();
+                            p.raw_permission = None;
+                            p.raw_grants.clear();
+                            p.raw_barrier = frame.seq;
+                            p.raw.desynchronized = p.raw_capable;
                         }
                     }
                     if let Some(raw) = frame.raw_event() {
@@ -621,22 +827,57 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                         }
                         let allowed = runtime_allowed
                             && unlocked
-                            && frame.seq > p.raw_barrier
+                            && frame.mode != "RESETTING"
+                            && p.submit_permission(Instant::now())
                             && selected.as_deref() == Some(p.record.device.as_str());
                         let generation = p.raw.generation;
-                        let actions = p.raw.input(raw, Instant::now(), allowed);
-                        if generation != p.raw.generation {
-                            p.switch_tab_session = None;
-                        }
+                        let decision = p.apply_raw(&frame, raw, Instant::now(), allowed);
                         // Cancellation anywhere in a repaired batch invalidates its UI work.
                         if generation == p.raw.generation {
-                            for action in actions {
-                                let session =
-                                    p.switch_tab_session.get_or_insert_with(|| Arc::new(()));
+                            if decision.last_begin.is_some() {
+                                p.provider_gesture = None;
+                                p.provider_epoch = crate::provider_epoch(app);
+                            }
+                            if let Some(ready) =
+                                p.release_raw_ptt(Instant::now(), allowed && audio_ready)
+                            {
+                                p.dispatch_runtime(
+                                    app,
+                                    shared,
+                                    &ready,
+                                    Kind::Down,
+                                    (revision, os_generation),
+                                )?;
+                            }
+                            for (action, context) in decision.actions {
+                                let (provider, session) = if action
+                                    == crate::raw_buttons::Action::ToggleProvider
+                                {
+                                    if decision.last_begin.is_some_and(|seq| seq > context.seq) {
+                                        continue;
+                                    }
+                                    let Some((epoch, grant)) =
+                                        p.provider_epoch.zip(p.raw_permission)
+                                    else {
+                                        continue;
+                                    };
+                                    let token = p.provider_gesture.insert(Arc::new(()));
+                                    (
+                                        Some((epoch, grant + crate::raw_buttons::DELIVERY)),
+                                        Arc::downgrade(token),
+                                    )
+                                } else {
+                                    if context.seq <= p.raw_barrier {
+                                        continue;
+                                    }
+                                    let token =
+                                        p.switch_tab_session.get_or_insert_with(|| Arc::new(()));
+                                    (None, Arc::downgrade(token))
+                                };
                                 SwitchTabDispatch {
                                     device: p.record.device.clone(),
                                     pair_id: p.record.pair_id.clone(),
-                                    session: Arc::downgrade(session),
+                                    session,
                                     revision,
                                     os_generation,
                                 }
@@ -650,27 +891,21 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                                             pair_id: p.record.pair_id.clone(),
                                             dn: p.dn.clone(),
                                             hn: p.hn.clone(),
-                                            press: frame.press,
+                                            press: context.press,
                                         },
-                                        seq: frame.seq,
+                                        seq: context.seq,
                                         segment: frame.segment,
                                         kind: Kind::Submit,
                                         suppress: false,
+                                        raw_authorization: Some((revision, os_generation)),
                                     },
+                                    provider,
                                 );
                             }
                         }
                         continue;
                     }
                     if p.raw_capable {
-                        if frame.seq > p.raw_barrier
-                            && (frame.ptt
-                                || matches!(frame.mode.as_str(), "TALK" | "COMBO" | "RESETTING"))
-                        {
-                            p.raw_barrier = frame.seq;
-                            p.raw.cancel();
-                            p.switch_tab_session = None;
-                        }
                         // Raw sessions never enter either legacy gesture timer.
                         if frame.tab_transport()
                             || matches!(
@@ -688,6 +923,18 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                         selected.as_deref(),
                         audio_ready,
                     );
+                    if p.raw_capable
+                        && p.controls
+                            .latest
+                            .as_ref()
+                            .is_some_and(|latest| latest.seq == frame.seq)
+                        && frame.seq > p.raw_barrier
+                        && (frame.ptt
+                            || matches!(frame.mode.as_str(), "TALK" | "COMBO" | "RESETTING"))
+                    {
+                        p.raw_barrier = frame.seq;
+                        p.switch_tab_session = None;
+                    }
                     if runtime_allowed && !switch_tab {
                         shared
                             .lock()
@@ -807,51 +1054,71 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                             }
                             continue;
                         }
-                        let identity = Identity {
-                            device: p.record.device.clone(),
-                            pair_id: p.record.pair_id.clone(),
-                            dn: p.dn.clone(),
-                            hn: p.hn.clone(),
-                            press: frame.press,
-                        };
-                        let mut h = shared.lock().map_err(|_| "host_lock")?;
-                        if kind == Kind::Down {
-                            h.runtime.cancelled = false;
-                            h.runtime.route_error = None;
-                            h.runtime.live = Some(Live {
-                                identity: identity.clone(),
-                                segment: frame.segment,
-                                held: true,
-                                paused: false,
-                                suppress: false,
-                            });
-                        }
-                        let mut event_identity = identity;
-                        if let Some(l) = h.runtime.live.as_mut() {
-                            if l.identity.device == p.record.device {
-                                event_identity = l.identity.clone();
-                                l.suppress |= frame.suppress;
-                                l.segment = frame.segment;
-                                if matches!(kind, Kind::Up | Kind::FinishNoSend | Kind::Cancel) {
-                                    l.held = false;
+                        if p.raw_capable {
+                            match kind {
+                                Kind::Down => {
+                                    p.defer_raw_ptt(&frame, Instant::now());
+                                    if let Some(ready) = p.release_raw_ptt(
+                                        Instant::now(),
+                                        p.submit_permission(Instant::now())
+                                            && unlocked
+                                            && audio_ready,
+                                    ) {
+                                        p.dispatch_runtime(
+                                            app,
+                                            shared,
+                                            &ready,
+                                            Kind::Down,
+                                            (revision, os_generation),
+                                        )?;
+                                    }
+                                    continue;
                                 }
-                                l.paused = frame.mode == "COMBO";
+                                Kind::Pause | Kind::Resume => {
+                                    if p.pending_ptt
+                                        .is_some_and(|(press, _, _)| press == frame.press)
+                                    {
+                                        if let Some(ready) = p.release_raw_ptt(
+                                            Instant::now(),
+                                            p.submit_permission(Instant::now())
+                                                && unlocked
+                                                && audio_ready,
+                                        ) {
+                                            p.dispatch_runtime(
+                                                app,
+                                                shared,
+                                                &ready,
+                                                Kind::Down,
+                                                (revision, os_generation),
+                                            )?;
+                                        }
+                                        continue;
+                                    }
+                                }
+                                Kind::Up | Kind::FinishNoSend | Kind::Cancel => {
+                                    p.pending_ptt = None;
+                                    p.raw_ptt_proof = None;
+                                }
+                                _ => {}
+                            }
+                            let owner = shared
+                                .lock()
+                                .map_err(|_| "host_lock")?
+                                .runtime
+                                .live
+                                .as_ref()
+                                .is_some_and(|live| {
+                                    live.identity.device == p.record.device
+                                        && live.identity.dn == p.dn
+                                        && live.identity.hn == p.hn
+                                        && (live.identity.press == frame.press
+                                            || kind == Kind::Cancel)
+                                });
+                            if !owner {
+                                continue;
                             }
                         }
-                        if kind != Kind::Submit {
-                            runtime::close_bridge(&h.bridge);
-                        }
-                        drop(h);
-                        runtime::dispatch(
-                            app,
-                            Input {
-                                identity: event_identity,
-                                seq: frame.seq,
-                                segment: frame.segment,
-                                kind,
-                                suppress: frame.suppress,
-                            },
-                        );
+                        p.dispatch_runtime(app, shared, &frame, kind, (revision, os_generation))?;
                     }
                 }
                 _ => {}
@@ -919,7 +1186,16 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                     u8::from(submit_ready),
                     u8::from(permit)
                 );
-                let _ = control.send_to(sign(&p.record.key, &g).as_bytes(), p.endpoint);
+                if control
+                    .send_to(sign(&p.record.key, &g).as_bytes(), p.endpoint)
+                    .is_ok()
+                    && p.raw_capable
+                {
+                    p.raw_grants
+                        .retain(|(_, at, _)| at.elapsed() < crate::raw_buttons::DELIVERY);
+                    p.raw_grants
+                        .push_back((g[5..].into(), p.last_g, submit_ready));
+                }
                 if selected.as_deref() == Some(id) {
                     let token = live.map(|l| l.identity.token()).unwrap_or_default();
                     h.bridge.lock().map_err(|_| "audio_lock")?.permission(
@@ -1013,8 +1289,15 @@ fn cancel(shared: &Arc<Mutex<HostState>>, app: &AppHandle, notify: bool) {
             }
         }
         runtime::close_bridge(&h.bridge);
-        let identity = h.runtime.lease.as_ref().map(|l| l.identity.clone());
-        h.runtime.live = None;
+        let identity = h
+            .runtime
+            .live
+            .take()
+            .map(|live| live.identity)
+            .or_else(|| h.runtime.lease.as_ref().map(|lease| lease.identity.clone()));
+        if let Some(identity) = &identity {
+            h.runtime.cancelled_press = Some(identity.clone());
+        }
         h.sessions.clear();
         h.evidence.clear();
         h.runtime.cancelled = true;
@@ -1028,6 +1311,7 @@ fn cancel(shared: &Arc<Mutex<HostState>>, app: &AppHandle, notify: bool) {
                     segment: 0,
                     kind: Kind::Cancel,
                     suppress: true,
+                    raw_authorization: None,
                 },
             );
         }
@@ -1049,13 +1333,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn receiver_requires_authorized_peer_for_switch_edges_without_audio() {
-        let record = paired_record();
-        let device = record.device.clone();
-        let mut records = HashMap::from([(device.clone(), record.clone())]);
-        let now = Instant::now();
-        let mut peer = Peer {
+    fn peer(record: Record, now: Instant) -> Peer {
+        Peer {
             record,
             endpoint: "127.0.0.1:3334".parse().unwrap(),
             dn: "dn".into(),
@@ -1072,11 +1351,196 @@ mod tests {
             switch_tab_session: None,
             raw_capable: false,
             raw_barrier: 0,
+            raw_permission: None,
+            raw_grants: VecDeque::new(),
+            provider_gesture: None,
+            provider_epoch: None,
+            pending_ptt: None,
+            raw_ptt_proof: None,
             raw: crate::raw_buttons::Stream::default(),
             codec: None,
             invalid_frames: 0,
             bad_tags: 0,
-        };
+        }
+    }
+
+    fn fixture_frame(seq: u32, action: &str, state: &str) -> Frame {
+        let base = format!("X1|E|device|dn|hn|{seq}|{action}|{state}");
+        Frame::parse(&base.split('|').collect::<Vec<_>>()).unwrap()
+    }
+
+    fn raw_fixture(peer: &mut Peer, now: Instant, frame: &Frame) -> crate::raw_buttons::Decision {
+        if !peer.controls.replay.accept(u64::from(frame.seq)) {
+            return crate::raw_buttons::Decision::default();
+        }
+        peer.apply_raw(frame, frame.raw_event().unwrap(), now, true)
+    }
+
+    fn raw_peer(now: Instant) -> Peer {
+        let mut peer = peer(paired_record(), now);
+        peer.raw_capable = true;
+        peer.controls.select_raw_buttons();
+        peer.controls
+            .apply(&fixture_frame(1, "STATE", "0|0|IDLE|0|0|0|0"), true, true);
+        raw_fixture(
+            &mut peer,
+            now,
+            &fixture_frame(2, "BUTTON_STATE:0:0:0", "0|0|IDLE|0|0|0|0"),
+        );
+        peer
+    }
+
+    #[test]
+    fn raw_ptt_requires_contiguous_device_time_proof_on_either_arrival_order() {
+        for proof_first in [false, true] {
+            let now = Instant::now();
+            let mut p = raw_peer(now);
+            let down = fixture_frame(3, "DOWN", "1|0|TALK|3|3|0|0");
+            let edge = fixture_frame(4, "BUTTON_EDGE:1:10:9", "1|0|TALK|3|3|0|0");
+            let boundary = fixture_frame(5, "BUTTON_STATE:1:110:9", "1|0|TALK|3|3|0|0");
+            let proof = fixture_frame(6, "BUTTON_STATE:1:111:9", "1|0|TALK|3|3|0|0");
+            if !proof_first {
+                assert_eq!(p.controls.apply(&down, true, true), vec![Kind::Down]);
+                p.defer_raw_ptt(&down, now);
+            }
+            raw_fixture(&mut p, now + Duration::from_millis(10), &edge);
+            raw_fixture(&mut p, now + Duration::from_millis(110), &boundary);
+            assert!(p
+                .release_raw_ptt(now + Duration::from_millis(110), true)
+                .is_none());
+            raw_fixture(&mut p, now + Duration::from_millis(111), &proof);
+            if proof_first {
+                assert_eq!(p.controls.apply(&down, true, true), vec![Kind::Down]);
+                p.defer_raw_ptt(&down, now + Duration::from_millis(111));
+            }
+            assert_eq!(
+                p.release_raw_ptt(now + Duration::from_millis(111), true)
+                    .unwrap()
+                    .press,
+                3
+            );
+            assert!(p
+                .release_raw_ptt(now + Duration::from_millis(112), true)
+                .is_none());
+            assert!(p.controls.apply(&down, true, true).is_empty());
+        }
+    }
+
+    #[test]
+    fn short_raw_ptt_released_before_reordered_proof_cannot_start() {
+        let now = Instant::now();
+        let mut p = raw_peer(now);
+        let down = fixture_frame(3, "DOWN", "1|0|TALK|3|3|0|0");
+        assert_eq!(p.controls.apply(&down, true, true), vec![Kind::Down]);
+        p.defer_raw_ptt(&down, now);
+        let up = fixture_frame(5, "UP", "0|0|IDLE|3|3|0|0");
+        assert_eq!(p.controls.apply(&up, true, true), vec![Kind::Up]);
+        for (seq, action, state) in [
+            (6, "BUTTON_EDGE:2:80:0", "0|0|IDLE|3|3|0|0"),
+            (4, "BUTTON_EDGE:1:10:9", "1|0|TALK|3|3|0|0"),
+            (7, "BUTTON_STATE:2:150:0", "0|0|IDLE|3|3|0|0"),
+        ] {
+            let at = now + Duration::from_millis(150);
+            assert!(raw_fixture(&mut p, at, &fixture_frame(seq, action, state))
+                .actions
+                .is_empty());
+            assert!(p.release_raw_ptt(at, true).is_none());
+        }
+    }
+
+    #[test]
+    fn raw_combo_repairs_reordered_down_but_only_resumes_after_fresh_raw_proof() {
+        let now = Instant::now();
+        let mut p = raw_peer(now);
+        let combo = fixture_frame(5, "COMBO_BEGIN", "1|1|COMBO|3|3|5|1");
+        let resume = fixture_frame(7, "COMBO_RESUME", "1|0|TALK|3|7|5|1");
+        assert_eq!(p.controls.apply(&combo, true, true), vec![Kind::Down]);
+        p.defer_raw_ptt(&combo, now);
+        for (seq, action, state) in [
+            (4, "BUTTON_EDGE:1:10:9", "1|0|TALK|3|3|0|0"),
+            (6, "BUTTON_EDGE:2:50:11", "1|1|COMBO|3|3|5|1"),
+        ] {
+            raw_fixture(
+                &mut p,
+                now + Duration::from_millis(50),
+                &fixture_frame(seq, action, state),
+            );
+        }
+        assert!(p.release_raw_ptt(now, true).is_none());
+        assert!(p
+            .controls
+            .apply(&fixture_frame(3, "DOWN", "1|0|TALK|3|3|0|0"), true, true)
+            .is_empty());
+        assert_eq!(p.controls.apply(&resume, true, true), vec![Kind::Resume]);
+        assert!(p.release_raw_ptt(now, true).is_none());
+        raw_fixture(
+            &mut p,
+            now + Duration::from_millis(150),
+            &fixture_frame(8, "BUTTON_EDGE:3:150:9", "1|0|TALK|3|7|5|1"),
+        );
+        assert!(
+            p.release_raw_ptt(now + Duration::from_millis(150), true)
+                .unwrap()
+                .suppress
+        );
+    }
+
+    #[test]
+    fn triple_consumes_control_and_can_toggle_with_no_audio_permission() {
+        for audio in [false, true] {
+            let now = Instant::now();
+            let mut p = raw_peer(now);
+            let down = fixture_frame(3, "DOWN", "1|0|TALK|3|3|0|0");
+            if p.controls.apply(&down, audio, true).contains(&Kind::Down) {
+                p.defer_raw_ptt(&down, now);
+            }
+            for (seq, action, state) in [
+                (4, "BUTTON_EDGE:1:10:9", "1|0|TALK|3|3|0|0"),
+                (6, "BUTTON_EDGE:2:109:15", "1|1|COMBO|3|3|5|1"),
+            ] {
+                assert!(raw_fixture(
+                    &mut p,
+                    now + Duration::from_millis(109),
+                    &fixture_frame(seq, action, state)
+                )
+                .actions
+                .is_empty());
+            }
+            p.controls.apply(
+                &fixture_frame(5, "COMBO_BEGIN", "1|1|COMBO|3|3|5|1"),
+                audio,
+                true,
+            );
+            assert!(p.pending_ptt.is_none());
+            p.controls.apply(
+                &fixture_frame(7, "COMBO_RESUME", "1|0|TALK|3|7|5|1"),
+                audio,
+                true,
+            );
+            let held = fixture_frame(8, "BUTTON_EDGE:3:490:13", "1|0|TALK|3|7|5|1");
+            assert!(raw_fixture(&mut p, now + Duration::from_millis(490), &held)
+                .actions
+                .is_empty());
+            assert!(p
+                .release_raw_ptt(now + Duration::from_millis(490), audio)
+                .is_none());
+            let end = fixture_frame(10, "BUTTON_EDGE:4:520:0", "0|0|FINISH_NO_SEND|3|7|5|1");
+            let at = now + Duration::from_millis(520);
+            assert_eq!(
+                raw_fixture(&mut p, at, &end).actions[0].0,
+                crate::raw_buttons::Action::ToggleProvider
+            );
+            assert!(raw_fixture(&mut p, at, &end).actions.is_empty());
+        }
+    }
+
+    #[test]
+    fn receiver_requires_authorized_peer_for_switch_edges_without_audio() {
+        let record = paired_record();
+        let device = record.device.clone();
+        let mut records = HashMap::from([(device.clone(), record.clone())]);
+        let now = Instant::now();
+        let mut peer = peer(record, now);
         let state = Frame::parse(&[
             "X1", "E", &device, "dn", "hn", "1", "STATE", "0", "0", "IDLE", "0", "0", "0", "0",
         ])

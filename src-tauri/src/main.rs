@@ -4,11 +4,9 @@ mod background_project_switcher;
 // Debug-build-only local verification harness (never compiled into release).
 #[cfg(debug_assertions)]
 mod dev_control;
-// ESP32 devices are a Windows-only backend (BLE / WLAN / DPAPI / audio bridge).
-// macOS v1 compiles the same API surface reporting `unsupported_platform`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod devices;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 #[path = "devices_unsupported.rs"]
 mod devices;
 mod general_settings;
@@ -258,6 +256,7 @@ struct TabManager {
     // Invariant: None or a tab of `active_provider`.
     active_tab_id: Option<usize>,
     active_provider: Provider,
+    provider_epoch: u64,
     last_active: HashMap<Provider, usize>,
     provider_switch_in_progress: bool,
     next_tab_id: usize,
@@ -323,6 +322,7 @@ impl TabManager {
             loaded_tabs: HashSet::new(),
             active_tab_id: None,
             active_provider: Provider::default(),
+            provider_epoch: 0,
             last_active: HashMap::new(),
             provider_switch_in_progress: false,
             next_tab_id: 1,
@@ -586,6 +586,7 @@ impl TabManager {
             return Ok(None);
         }
         self.provider_switch_in_progress = true;
+        self.provider_epoch = self.provider_epoch.wrapping_add(1);
         Ok(Some(ProviderSwitchPlan {
             previous_provider: self.active_provider,
             previous_tab: self.active_tab_id,
@@ -2255,6 +2256,9 @@ fn promote_standby_ptt_tab(app_handle: &AppHandle) -> Result<(usize, bool), Stri
         // Explicit internal provider activation: the standby belongs to the
         // provider that was visible when the window went to the tray.
         let provider_changed = tabs.active_provider != provider;
+        if provider_changed {
+            tabs.provider_epoch = tabs.provider_epoch.wrapping_add(1);
+        }
         tabs.active_provider = provider;
         tabs.set_active(Some(standby_id));
         if ready {
@@ -2385,6 +2389,28 @@ pub(crate) fn desktop_action_allowed(app: &AppHandle) -> bool {
         && app.state::<PttState>().0.safe_for_background_switch()
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn provider_epoch(app: &AppHandle) -> Option<u64> {
+    app.state::<TabState>()
+        .lock()
+        .ok()
+        .map(|tabs| tabs.provider_epoch)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn toggle_device_provider(app: &AppHandle, expected_epoch: u64) -> Result<(), String> {
+    if !desktop_action_allowed(app) || app.get_window(MAIN_WINDOW_LABEL).is_none() {
+        return Ok(());
+    }
+    let provider = match active_provider(app)? {
+        Provider::Chatgpt => Provider::Claude,
+        Provider::Claude => Provider::Chatgpt,
+    };
+    switch_provider_if_current(app, provider, Some(expected_epoch))?;
+    refresh_tab_host(app);
+    Ok(())
+}
+
 // Call on the main thread; both keyboard and authenticated device gestures use this path.
 pub(crate) fn perform_desktop_action(app: &AppHandle, action: DesktopAction) -> Result<(), String> {
     if !desktop_action_allowed(app) {
@@ -2486,12 +2512,26 @@ fn switch_provider_internal(
     app_handle: &AppHandle,
     provider: Provider,
 ) -> Result<TabSnapshot, String> {
+    switch_provider_if_current(app_handle, provider, None)
+}
+
+fn switch_provider_if_current(
+    app_handle: &AppHandle,
+    provider: Provider,
+    expected_epoch: Option<u64>,
+) -> Result<TabSnapshot, String> {
     let tracker = Arc::clone(&app_handle.state::<PttState>().0);
     if let Some(reason) = tracker.provider_switch_blocker() {
         return Err(reason.to_string());
     }
     let state = app_handle.state::<TabState>();
-    let plan = state.lock()?.begin_provider_switch(provider)?;
+    let mut tabs = state.lock()?;
+    if expected_epoch.is_some_and(|epoch| epoch != tabs.provider_epoch) {
+        drop(tabs);
+        return snapshot(app_handle);
+    }
+    let plan = tabs.begin_provider_switch(provider)?;
+    drop(tabs);
     let Some(plan) = plan else {
         focus_active_tab(app_handle);
         return snapshot(app_handle);
@@ -3515,6 +3555,32 @@ fn schedule_ptt_start(
     });
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn resume_unstarted_device_ptt(app: &AppHandle, tracker: &Arc<PttTracker>) {
+    if !tracker
+        .owner
+        .lock()
+        .is_ok_and(|owner| *owner == Some(PttSource::Device))
+    {
+        return;
+    }
+    let Some(tab) = tracker.target_tab_id.lock().ok().and_then(|tab| *tab) else {
+        return;
+    };
+    let Some(generation) = tracker.current_generation(tab) else {
+        return;
+    };
+    if let Some(webview) = get_tab_webview(app, tab) {
+        let _ = tracker.scheduled_generation.compare_exchange(
+            generation,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        schedule_ptt_start(webview, Arc::clone(tracker), tab, generation, true);
+    }
+}
+
 // Reuse the exact Start/Finish selectors for the recovery probe. Only the
 // safe (nativeSend=false) Finish can be clicked during recovery.
 fn recovery_probe_script(provider: Provider) -> String {
@@ -4478,8 +4544,12 @@ fn main() {
                 app.path().app_config_dir()?.join("esp32-pairs.dpapi"),
                 app.handle().clone(),
             )?);
-            // No device workers and no .dpapi file outside Windows.
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            app.manage(devices::Devices::start(
+                app.path().app_config_dir()?.join("esp32-pairs.sealed"),
+                app.handle().clone(),
+            )?);
+            #[cfg(not(any(windows, target_os = "macos")))]
             app.manage(devices::Devices::unsupported());
             let project_settings_path: PathBuf =
                 app.path().app_config_dir()?.join("project-settings.json");
@@ -5390,12 +5460,17 @@ mod provider_tab_tests {
     fn switching_restores_each_providers_last_active_tab() {
         let (mut tabs, gs, cs) = mixed(3, 2);
         tabs.set_active(Some(gs[1]));
+        let queued_epoch = tabs.provider_epoch;
         assert_eq!(switch(&mut tabs, Provider::Claude), Some(cs[1]));
         assert_eq!(tabs.active_tab_id, Some(cs[1]));
         assert_eq!(ids(&tabs.snapshot()), cs);
         tabs.set_active(Some(cs[0]));
 
         assert_eq!(switch(&mut tabs, Provider::Chatgpt), Some(gs[1]));
+        assert_ne!(
+            tabs.provider_epoch, queued_epoch,
+            "a queued gesture cannot survive a round trip"
+        );
         assert_eq!(tabs.snapshot().active_tab_id, Some(gs[1]));
         assert_eq!(ids(&tabs.snapshot()), gs);
         assert_eq!(switch(&mut tabs, Provider::Claude), Some(cs[0]));

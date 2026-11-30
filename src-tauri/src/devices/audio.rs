@@ -306,15 +306,23 @@ pub fn start(shared: Arc<Mutex<Bridge>>, stop: Arc<AtomicBool>) {
         drop(stream);
     });
 }
+#[cfg(windows)]
+fn cable_device(name: &str, direction: &str) -> bool {
+    name.starts_with(&format!("CABLE {direction} (")) && name.contains("VB-Audio")
+}
+
+#[cfg(target_os = "macos")]
+fn cable_device(name: &str, _direction: &str) -> bool {
+    // The Core Audio device exposes input and output on the same device.
+    name.eq_ignore_ascii_case("VB-Cable")
+}
+
 fn open(shared: Arc<Mutex<Bridge>>) -> Result<cpal::Stream, &'static str> {
     let host = cpal::default_host();
     let mut outputs = host
         .output_devices()
         .map_err(|_| "enumeration_failed")?
-        .filter(|d| {
-            d.name()
-                .is_ok_and(|n| n.starts_with("CABLE Input (") && n.contains("VB-Audio"))
-        });
+        .filter(|d| d.name().is_ok_and(|name| cable_device(&name, "Input")));
     let device = outputs.next().ok_or("cable_input_missing")?;
     if outputs.next().is_some() {
         return Err("cable_input_ambiguous");
@@ -322,10 +330,7 @@ fn open(shared: Arc<Mutex<Bridge>>) -> Result<cpal::Stream, &'static str> {
     let inputs = host
         .input_devices()
         .map_err(|_| "enumeration_failed")?
-        .filter(|d| {
-            d.name()
-                .is_ok_and(|n| n.starts_with("CABLE Output (") && n.contains("VB-Audio"))
-        })
+        .filter(|d| d.name().is_ok_and(|name| cable_device(&name, "Output")))
         .count();
     if inputs != 1 {
         return Err("cable_output_missing_or_ambiguous");
@@ -346,7 +351,7 @@ fn open(shared: Arc<Mutex<Bridge>>) -> Result<cpal::Stream, &'static str> {
         .with_sample_rate(cpal::SampleRate(48000));
     let format = supported.sample_format();
     let mut config = supported.config();
-    // WASAPI shared mode chooses its supported block size. DSP is always 960
+    // The native host chooses its supported block size. DSP is always 960
     // samples per 20ms, regardless of callback slicing by the driver.
     config.buffer_size = cpal::BufferSize::Default;
     let channels = config.channels as usize;

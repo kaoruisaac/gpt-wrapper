@@ -18,10 +18,7 @@ tauri-plugin-autostart = "2.7.0"
 uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 
-# Windows native adapter: WebView2 COM, Win32 UI and the ESP32 device backend
-# (BLE, WLAN, DPAPI, audio bridge). None of these are compiled for macOS.
-[target.'cfg(windows)'.dependencies]
-webview2-com = "0.39.1"
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 cpal = "0.15.3"
 sha2 = "0.10"
 hmac = "0.12"
@@ -33,6 +30,9 @@ zeroize = { version = "1", features = ["derive"] }
 roxmltree = "0.21"
 aes-gcm = "0.10.3"
 hkdf = "0.12"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62.2"
@@ -60,6 +60,10 @@ features = [
 # macOS native adapter: WKWebView bridge/navigation/input and AppKit windows.
 # Versions match the objc2 stack already used by tao/wry/muda.
 [target.'cfg(target_os = "macos")'.dependencies]
+btleplug = "=0.13.5"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+security-framework = "3"
+objc2-core-wlan = "0.3"
 objc2 = "0.6.5"
 block2 = "0.6.2"
 objc2-foundation = { version = "0.3.2", features = [
@@ -75,6 +79,8 @@ objc2-foundation = { version = "0.3.2", features = [
     "NSValue",
     "NSDate",
     "NSProcessInfo",
+    "NSNotification",
+    "NSOperation",
 ] }
 objc2-app-kit = { version = "0.3.2", features = [
     "NSApplication",

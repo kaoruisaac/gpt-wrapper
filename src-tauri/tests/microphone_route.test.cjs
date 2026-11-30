@@ -332,6 +332,21 @@ const audio = () => ({ audio: { noiseSuppression: true, echoCancellation: false,
   await leaseTab.mediaDevices.getUserMedia({ audio: true });
   assert.equal(leaseTab.calls.at(-1).audio.deviceId.exact, "B", "preference restored without a global policy change");
 
+  const macLease = harness("claude.ai");
+  macLease.window.__GPT_WRAPPER_MIC_ROUTE__.configure(B, 1);
+  const macCable = { kind: "audioinput", deviceId: "mac-cable", label: "VB-Cable" };
+  macLease.setInputs([macCable, { ...macCable, deviceId: "default" },
+    { ...macCable, deviceId: "other", label: "VB-Cable Monitor" }]);
+  await macLease.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, true);
+  assert.equal(macLease.messages.at(-1).event, "applied");
+  macLease.click("口述輸入");
+  await macLease.mediaDevices.getUserMedia({ audio: true });
+  assert.equal(macLease.calls.at(-1).audio.deviceId.exact, "mac-cable");
+  macLease.window.__GPT_WRAPPER_MIC_ROUTE__.revokeDictationLease(leaseId);
+  macLease.setInputs([macCable, { ...macCable, deviceId: "duplicate" }]);
+  await macLease.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, true);
+  assert.equal(macLease.messages.at(-1).event, "failed");
+
   const lateLease = harness();
   lateLease.window.__GPT_WRAPPER_MIC_ROUTE__.configure(B, 1);
   lateLease.setInputs([{ kind: "audioinput", deviceId: "origin-cable", label: "CABLE Output (VB-Audio Virtual Cable)" }]);
