@@ -68,6 +68,23 @@ struct Peer {
     bad_tags: u64,
 }
 impl Peer {
+    // The live record, not the snapshot from discovery, determines whether
+    // this is a runtime session. BLE+Wi-Fi is expected during provisioning.
+    fn observe_ble_online(&mut self, records: &HashMap<String, Record>) {
+        self.wifi_only = false;
+        self.clear_raw_work();
+        self.raw.cancel();
+        self.raw_permission = None;
+        self.raw_grants.clear();
+        if records.get(&self.record.device).is_some_and(|r| {
+            r.pair_id == self.record.pair_id
+                && r.key == self.record.key
+                && r.state == PairState::Paired
+        }) {
+            self.raw.desynchronized = self.raw_capable;
+        }
+    }
+
     fn submit_permission(&self, now: Instant) -> bool {
         self.raw_permission
             .is_some_and(|sent| now.saturating_duration_since(sent) < crate::raw_buttons::DELIVERY)
@@ -687,10 +704,7 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                     if fields[5] == "W" {
                         p.wifi_only = true;
                     } else if fields[5] == "B" {
-                        p.wifi_only = false;
-                        p.clear_raw_work();
-                        p.raw.cancel();
-                        p.raw.desynchronized = p.raw_capable;
+                        p.observe_ble_online(&records);
                         let mut h = shared.lock().map_err(|_| "host_lock")?;
                         if h.runtime
                             .live
@@ -1362,6 +1376,33 @@ mod tests {
             invalid_frames: 0,
             bad_tags: 0,
         }
+    }
+
+    #[test]
+    fn provisioning_ble_online_does_not_expire_raw_capable_peer() {
+        let now = Instant::now();
+        let mut record = paired_record();
+        record.state = PairState::Prepared;
+        let mut p = peer(record.clone(), now);
+        p.authenticated = true;
+        p.raw_capable = true;
+        p.phase = "CANDIDATE".into();
+        let mut records = HashMap::from([(record.device.clone(), record.clone())]);
+        for phase in ["CANDIDATE", "PREPARED", "WAIT_FINAL", "FINALIZED"] {
+            p.phase = phase.into();
+            p.observe_ble_online(&records);
+            assert!(!p.raw.desynchronized);
+            assert!(!p.runtime_allowed(&records));
+        }
+        p.wifi_only = true;
+        assert!(!p.runtime_allowed(&records));
+        records.get_mut(&record.device).unwrap().state = PairState::Paired;
+        assert!(p.runtime_allowed(&records));
+        // Even though discovery captured a Prepared record, runtime revocation
+        // must still invalidate the raw stream after host commit.
+        p.observe_ble_online(&records);
+        assert!(p.raw.desynchronized);
+        assert!(!p.runtime_allowed(&records));
     }
 
     fn fixture_frame(seq: u32, action: &str, state: &str) -> Frame {

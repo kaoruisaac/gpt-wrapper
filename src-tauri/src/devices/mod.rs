@@ -262,7 +262,32 @@ impl Devices {
     }
 }
 impl Engine {
+    // Bounded, local diagnostics; only fixed phase labels and internal error
+    // codes, never request/response bodies, credentials, keys or nonces.
+    fn pairing_log(&self, event: &str) {
+        use std::io::Write;
+        let path = self.store.path.with_file_name("esp32-pairing.log");
+        let truncate = std::fs::metadata(&path).is_ok_and(|m| m.len() >= 128 * 1024);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(!truncate)
+            .truncate(truncate)
+            .open(path)
+        {
+            let seconds = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let _ = writeln!(f, "{seconds} {event}");
+        }
+        eprintln!("[esp32-pairing] {event}");
+    }
+
     fn stage(&mut self, stage: &str) {
+        if self.wizard.as_ref().is_some_and(|w| w.stage != stage) {
+            self.pairing_log(&format!("stage={stage}"));
+        }
         if let Some(w) = &mut self.wizard {
             if w.stage != stage {
                 w.stage = stage.into();
@@ -280,6 +305,11 @@ impl Engine {
             .map(|w| w.stage.as_str())
             .unwrap_or("receiver")
             .to_owned();
+        // Do not log arbitrary error strings, which may come from other layers.
+        self.pairing_log(&format!(
+            "failure stage={failure_stage} reset_required={}",
+            reason.ends_with("_reset_required")
+        ));
         let uncertain = reason.ends_with("_reset_required")
             || self.wizard.as_ref().is_some_and(|w| w.needs_physical_reset)
             || self.candidate.as_ref().is_some_and(|r| {
@@ -393,11 +423,34 @@ impl Engine {
         }
     }
     fn setup(&mut self, op: &str, args: Value) -> Result<Value, String> {
-        self.link
+        let result = self
+            .link
             .as_mut()
-            .ok_or("ble_disconnected")?
-            .setup(op, args)
+            .ok_or_else(|| "ble_disconnected".to_string())
+            .and_then(|link| link.setup(op, args));
+        if matches!(op, "PREPARE" | "COMMIT" | "FINALIZE" | "CANCEL") {
+            // Link::setup returns only internal protocol/transport labels.
+            match &result {
+                Ok(_) => self.pairing_log(&format!("op={op} reply_received=true")),
+                Err(reason) => self.pairing_log(&format!("op={op} error={reason}")),
+            }
+        }
+        result
     }
+
+    fn ensure_cancel_safe(&self) -> Result<(), String> {
+        if self.finalized
+            || self.wizard.as_ref().is_some_and(|w| w.needs_physical_reset)
+            || self.candidate.as_ref().is_some_and(|c| {
+                matches!(c.state, PairState::CommittedWaitFinal | PairState::Paired)
+            })
+            || (self.candidate.is_some() && !self.link.as_ref().is_some_and(|l| l.usable()))
+        {
+            return Err("commit_uncertain_reset_required".into());
+        }
+        Ok(())
+    }
+
     fn checked(&self, id: &Option<String>, revision: u64) -> Result<(), String> {
         if revision != self.revision {
             return Err("stale_ui_refresh_and_retry".into());
@@ -596,8 +649,9 @@ impl Engine {
                 self.stage("connecting");
             }
             "cancel" => {
+                self.ensure_cancel_safe()?;
                 self.stage("canceling");
-                if self.link.is_some() {
+                if self.link.as_ref().is_some_and(|l| l.usable()) {
                     self.setup("CANCEL", json!({}))?;
                 } else if self.candidate.is_some() {
                     return Err("commit_uncertain_reset_required".into());
@@ -654,7 +708,8 @@ impl Engine {
             }
             "retry" if current == "error" => {
                 // A fresh session cannot reuse any uncertain CTR state or candidate.
-                if self.link.is_some() {
+                self.ensure_cancel_safe()?;
+                if self.link.as_ref().is_some_and(|l| l.usable()) {
                     self.setup("CANCEL", json!({}))?;
                 }
                 if let Some(c) = &self.candidate {
@@ -881,6 +936,22 @@ impl Engine {
                 return Ok(());
             }
             if self.stage_at.elapsed() > Duration::from_secs(15) {
+                let status = self.host.lock().ok().and_then(|h| {
+                    h.evidence.get(&c.device).map(|p| {
+                        (
+                            p.pair_id == c.pair_id,
+                            p.phase == "FINALIZED",
+                            p.wifi_only,
+                            self.finalize_nonces
+                                .as_ref()
+                                .is_some_and(|(dn, hn)| *dn == p.dn && *hn == p.hn),
+                            p.seen.elapsed() < Duration::from_secs(2),
+                        )
+                    })
+                });
+                self.pairing_log(&format!(
+                    "wifi_only_timeout evidence(pair,finalized,wifi_only,session,fresh)={status:?}"
+                ));
                 return Err("commit_uncertain_reset_required".into());
             }
             return Ok(());
@@ -953,8 +1024,11 @@ impl Engine {
             next.candidates.insert(c.device.clone(), c.clone());
             self.store.save(next)?;
             self.finalized = true;
-            // An unavailable BLE reply is recoverable only through signed FINALIZED plus W.
-            let _ = self.setup("FINALIZE", args);
+            // A lost BLE reply may be recovered only by signed FINALIZED + W.
+            // Keep the diagnostic even when Wi-Fi evidence later proves success.
+            if self.setup("FINALIZE", args).is_err() {
+                self.pairing_log("finalize_reply_unconfirmed; awaiting signed wifi proof");
+            }
             self.stage("waiting_wifi_only");
         }
         Ok(())
@@ -1023,6 +1097,12 @@ pub async fn devices_action(
     tauri::async_runtime::spawn_blocking(move || {
         let _apartment = ble::Apartment::enter()?;
         let mut e = engine.lock().map_err(|_| "devices_lock")?;
+        let cleanup = matches!(action.op.as_str(), "cancel" | "retry");
+        let original = if cleanup {
+            e.wizard.as_ref().and_then(|w| w.error.clone())
+        } else {
+            None
+        };
         match e.action(action) {
             Ok(s) => Ok(s),
             Err(reason) => {
@@ -1040,6 +1120,15 @@ pub async fn devices_action(
                         | "receiver_not_ready_retry"
                 ) {
                     e.fail(&reason);
+                    if let (Some(mut original), Some(w)) = (original, e.wizard.as_mut()) {
+                        original.needs_physical_reset = w.needs_physical_reset;
+                        if w.needs_physical_reset {
+                            original.retry_action = "physical_reset".into();
+                        }
+                        let original_reason = original.reason.clone();
+                        w.error = Some(original);
+                        return Err(original_reason);
+                    }
                 }
                 Err(reason)
             }
@@ -1204,6 +1293,24 @@ mod tests {
         assert_eq!(f.engine.wizard.as_ref().unwrap().stage, "requires_reset");
         assert!(f.engine.host.lock().unwrap().records.is_empty());
     }
+    #[test]
+    fn cancel_after_commit_requires_reset_without_ble_write() {
+        let mut f = fixture();
+        let e = &mut f.engine;
+        let result = e.action(Action {
+            op: "cancel".into(),
+            wizard_id: Some("test".into()),
+            expected_revision: 0,
+            args: json!({}),
+        });
+        assert_eq!(
+            result.err().as_deref(),
+            Some("commit_uncertain_reset_required")
+        );
+        assert_eq!(e.wizard.as_ref().unwrap().stage, "waiting_wifi_only");
+        assert!(!e.store.data.candidates.is_empty());
+    }
+
     #[test]
     fn stale_ui_does_not_advance_a_transaction() {
         let mut f = fixture();
