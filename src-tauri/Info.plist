@@ -5,7 +5,7 @@
 	<key>NSMicrophoneUsageDescription</key>
 	<string>GPT Wrapper 需要使用麥克風，讓您在 ChatGPT 與 Claude 網頁中以按住說話（PTT）進行語音聽寫。音訊只會傳給您正在使用的 ChatGPT 或 Claude 網站。</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>GPT Wrapper 使用藍牙尋找您選擇配對的 ESP32 控制器並設定其 Wi-Fi。</string>
+	<string>GPT Wrapper 使用藍牙尋找您選擇配對的 ESP32 控制器並透過 Bluetooth 傳送按鍵與加密聽寫音訊，或設定其 Wi-Fi。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>GPT Wrapper 使用區域網路接收您已配對的 ESP32 控制器的按鍵與聽寫音訊。</string>
 </dict>

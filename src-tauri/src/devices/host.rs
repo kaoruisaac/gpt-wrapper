@@ -2,12 +2,12 @@ use super::{
     audio::{Bridge, Codec},
     control::{Controls, Frame, Kind},
     runtime::{self, Identity, Input, Live, Runtime},
-    store::{PairState, Record},
+    store::{PairState, Record, Transport},
+    transport::{Endpoint, Mux},
     wire::*,
 };
 use std::{
     collections::{HashMap, VecDeque},
-    net::{SocketAddr, UdpSocket},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, Weak,
@@ -23,7 +23,9 @@ pub struct Evidence {
     pub dn: String,
     pub hn: String,
     pub phase: String,
-    pub wifi_only: bool,
+    pub runtime_ready: bool,
+    pub transport: Transport,
+    pub final_proof: Option<(String, String)>,
     pub seen: Instant,
 }
 #[derive(Default)]
@@ -34,18 +36,23 @@ pub struct HostState {
     pub evidence: HashMap<String, Evidence>,
     pub error: Option<String>,
     pub ready: bool,
+    pub wifi_ready: bool,
+    pub wifi_error: Option<String>,
+    pub ble_error: Option<String>,
+    pub ble_status: HashMap<String, String>,
     pub bridge: Arc<Mutex<Bridge>>,
     pub runtime: Runtime,
     pub sessions: HashMap<String, (String, String)>,
 }
 struct Peer {
     record: Record,
-    endpoint: SocketAddr,
+    endpoint: Endpoint,
     dn: String,
     hn: String,
     authenticated: bool,
     phase: String,
-    wifi_only: bool,
+    runtime_ready: bool,
+    final_proof: Option<(String, String)>,
     seq: u32,
     last_state: Instant,
     last_g: Instant,
@@ -71,7 +78,7 @@ impl Peer {
     // The live record, not the snapshot from discovery, determines whether
     // this is a runtime session. BLE+Wi-Fi is expected during provisioning.
     fn observe_ble_online(&mut self, records: &HashMap<String, Record>) {
-        self.wifi_only = false;
+        self.runtime_ready = false;
         self.clear_raw_work();
         self.raw.cancel();
         self.raw_permission = None;
@@ -234,11 +241,15 @@ impl Peer {
 
     fn runtime_allowed(&self, records: &HashMap<String, Record>) -> bool {
         self.authenticated
-            && self.wifi_only
+            && self.runtime_ready
+            && self.endpoint.transport() == self.record.transport
             && matches!(self.phase.as_str(), "FINALIZED" | "PAIRED")
-            && records
-                .get(&self.record.device)
-                .is_some_and(|r| r.state == PairState::Paired)
+            && records.get(&self.record.device).is_some_and(|r| {
+                r.state == PairState::Paired
+                    && r.transport == self.record.transport
+                    && r.pair_id == self.record.pair_id
+                    && r.key == self.record.key
+            })
     }
 
     fn apply_controls(
@@ -453,20 +464,12 @@ pub fn start(shared: Arc<Mutex<HostState>>, stop: Arc<AtomicBool>, app: AppHandl
         }
     });
 }
-fn bind(port: u16) -> Result<UdpSocket, String> {
-    let s = UdpSocket::bind(("0.0.0.0", port)).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AddrInUse {
-            "port_in_use"
-        } else {
-            "bind_failed"
-        }
-    })?;
-    s.set_nonblocking(true).map_err(|_| "bind_failed")?;
-    Ok(s)
-}
-fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Result<(), String> {
-    let control = bind(3335)?;
-    let audio = bind(3333)?;
+fn run(
+    shared: &Arc<Mutex<HostState>>,
+    stop: &Arc<AtomicBool>,
+    app: &AppHandle,
+) -> Result<(), String> {
+    let mut control = Mux::new(shared.clone(), stop.clone());
     shared.lock().map_err(|_| "host_lock")?.ready = true;
     let mut peers = HashMap::<String, Peer>::new();
     let mut buf = [0; 2049];
@@ -487,6 +490,12 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
         .map_err(|_| "audio_lock")?
         .ready();
     while !stop.load(Ordering::SeqCst) {
+        if shared
+            .lock()
+            .is_ok_and(|mut h| std::mem::take(&mut h.retry))
+        {
+            control.retry(shared);
+        }
         let current_os_generation = super::workstation::generation();
         let unlocked = super::workstation::ready();
         let (changed, audio_ready) = {
@@ -526,6 +535,9 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                 || (was_audio && !audio_ready)
                 || shared.lock().is_ok_and(|h| h.runtime.route_error.is_some());
             cancel(shared, app, notify);
+            for p in peers.values() {
+                control.close(&p.endpoint);
+            }
             peers.clear();
             let h = shared.lock().map_err(|_| "host_lock")?;
             revision = h.runtime.invalidate;
@@ -570,8 +582,9 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
         peers.retain(|id, p| {
             let record_matches = records
                 .get(id)
-                .is_some_and(|r| r.pair_id == p.record.pair_id && r.key == p.record.key);
+                .is_some_and(|r| r.pair_id == p.record.pair_id && r.key == p.record.key && r.transport==p.record.transport);
             let keep = record_matches
+                && control.active(&p.endpoint)
                 && !p.raw.desynchronized
                 && p.last_state.elapsed() < Duration::from_secs(if p.authenticated { 2 } else { 3 })
                 && p.began.elapsed() < Duration::from_secs(86400);
@@ -581,6 +594,7 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                     p.raw.desynchronized, !record_matches, p.authenticated, p.last_state.elapsed().as_millis(),
                     p.began.elapsed().as_millis(), p.seq, p.invalid_frames, p.bad_tags);
             }
+            if !keep {control.close(&p.endpoint);}
             keep
         });
         if expired_switch_peer {
@@ -606,9 +620,12 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
             let (n, source) = match control.recv_from(&mut buf) {
                 Ok(x) => x,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => return Err("receiver_failed".into()),
+                Err(_) => {
+                    control.disable_wifi(shared, "receiver_failed");
+                    break;
+                }
             };
-            if source.port() != 3334 || !source.is_ipv4() || n > 512 {
+            if n > 512 {
                 continue;
             }
             let packet = match std::str::from_utf8(&buf[..n]) {
@@ -620,7 +637,10 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                 let Some(record) = records.get(f[2]) else {
                     continue;
                 };
-                if unhex(f[3], 8).is_err() || record.state == PairState::Quarantined {
+                if unhex(f[3], 8).is_err()
+                    || record.state == PairState::Quarantined
+                    || record.transport != source.transport()
+                {
                     continue;
                 }
                 // An untrusted beacon cannot replace any active or in-flight peer.
@@ -629,12 +649,13 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                         f[2].into(),
                         Peer {
                             record: record.clone(),
-                            endpoint: source,
+                            endpoint: source.clone(),
                             dn: f[3].into(),
                             hn: hex(&random::<8>()),
                             authenticated: false,
                             phase: String::new(),
-                            wifi_only: false,
+                            runtime_ready: false,
+                            final_proof: None,
                             seq: 0,
                             last_state: Instant::now(),
                             last_g: Instant::now(),
@@ -667,7 +688,7 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                             &format!("P6|H|{}|{}|{}", p.record.device, p.dn, p.hn),
                         )
                         .as_bytes(),
-                        source,
+                        source.clone(),
                     );
                 }
                 continue;
@@ -688,7 +709,13 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
             match (fields[0], fields[1], fields.len()) {
                 ("P6", "P", 5) => {
                     if !p.authenticated {
-                        p.codec = Codec::new(&p.record.key, &p.record.device, &p.dn, &p.hn);
+                        let key =
+                            zeroize::Zeroizing::new(if p.record.transport == Transport::Ble {
+                                super::transport::ble_key(&p.record)
+                            } else {
+                                p.record.key.clone()
+                            });
+                        p.codec = Codec::new(&key, &p.record.device, &p.dn, &p.hn);
                     }
                     p.authenticated = true;
                     let _ = control.send_to(
@@ -697,13 +724,15 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                             &format!("P6|A|{}|{}|{}", p.record.device, p.dn, p.hn),
                         )
                         .as_bytes(),
-                        source,
+                        source.clone(),
                     );
                 }
                 ("P6", "O", 6) if p.authenticated => {
-                    if fields[5] == "W" {
-                        p.wifi_only = true;
-                    } else if fields[5] == "B" {
+                    if (p.record.transport == Transport::Wifi && fields[5] == "W")
+                        || (p.record.transport == Transport::Ble && fields[5] == "L")
+                    {
+                        p.runtime_ready = true;
+                    } else if p.record.transport == Transport::Wifi && fields[5] == "B" {
                         p.observe_ble_online(&records);
                         let mut h = shared.lock().map_err(|_| "host_lock")?;
                         if h.runtime
@@ -724,8 +753,18 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                     if fields[5] != p.record.pair_id
                         || fields[6] != "1"
                         || fields[7] != "1"
-                        || fields[8] != "3335"
-                        || fields[9] != "3333"
+                        || fields[8]
+                            != if p.record.transport == Transport::Wifi {
+                                "3335"
+                            } else {
+                                "ble1"
+                            }
+                        || fields[9]
+                            != if p.record.transport == Transport::Wifi {
+                                "3333"
+                            } else {
+                                "runtime"
+                            }
                         || !matches!(
                             fields[10],
                             "CANDIDATE" | "PREPARED" | "WAIT_FINAL" | "FINALIZED" | "PAIRED"
@@ -753,8 +792,19 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                     p.phase = fields[10].into();
                     let mut echo = fields.clone();
                     echo[1] = "R";
-                    let _ =
-                        control.send_to(sign(&p.record.key, &echo.join("|")).as_bytes(), source);
+                    let _ = control.send_to(
+                        sign(&p.record.key, &echo.join("|")).as_bytes(),
+                        source.clone(),
+                    );
+                }
+                ("X1", "F", 8)
+                    if p.authenticated
+                        && p.record.transport == Transport::Ble
+                        && fields[5] == p.record.pair_id
+                        && unhex(fields[6], 8).is_ok()
+                        && unhex(fields[7], 8).is_ok() =>
+                {
+                    p.final_proof = Some((fields[6].into(), fields[7].into()));
                 }
                 // Capability proof is session-bound and authenticated. It grants no
                 // permission and cannot extend a control/audio lease. New firmware
@@ -773,8 +823,10 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                     }
                     let mut echo = fields.clone();
                     echo[1] = "U";
-                    let _ =
-                        control.send_to(sign(&p.record.key, &echo.join("|")).as_bytes(), source);
+                    let _ = control.send_to(
+                        sign(&p.record.key, &echo.join("|")).as_bytes(),
+                        source.clone(),
+                    );
                 }
                 ("X1", "K", 12) if p.authenticated => {
                     let acknowledged = fields[2..].join("|");
@@ -815,8 +867,10 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                     }
                     let mut echo = fields.clone();
                     echo[1] = "A";
-                    let _ =
-                        control.send_to(sign(&p.record.key, &echo.join("|")).as_bytes(), source);
+                    let _ = control.send_to(
+                        sign(&p.record.key, &echo.join("|")).as_bytes(),
+                        source.clone(),
+                    );
                     // Switch edges participate in replay but never extend audio
                     // state freshness or the PTT control lease.
                     let switch_tab = frame.tab_transport();
@@ -1029,7 +1083,7 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                             .dispatch(
                                 app,
                                 shared,
-                                source,
+                                source.clone(),
                                 crate::switch_tabs_gesture::Edge::Up,
                             );
                             continue;
@@ -1150,7 +1204,9 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                     dn: p.dn.clone(),
                     hn: p.hn.clone(),
                     phase: p.phase.clone(),
-                    wifi_only: p.wifi_only,
+                    runtime_ready: p.runtime_ready,
+                    transport: p.record.transport,
+                    final_proof: p.final_proof.clone(),
                     seen: p.last_state,
                 },
             );
@@ -1158,11 +1214,7 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                 p.hseq += 1;
                 p.last_g = Instant::now();
                 let h = shared.lock().map_err(|_| "host_lock")?;
-                let paired = records
-                    .get(id)
-                    .is_some_and(|r| r.state == PairState::Paired)
-                    && p.wifi_only
-                    && matches!(p.phase.as_str(), "PAIRED" | "FINALIZED");
+                let paired = p.runtime_allowed(&records);
                 let submit_ready = paired
                     && unlocked
                     && h.runtime.invalidate == revision
@@ -1201,7 +1253,7 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                     u8::from(permit)
                 );
                 if control
-                    .send_to(sign(&p.record.key, &g).as_bytes(), p.endpoint)
+                    .send_to(sign(&p.record.key, &g).as_bytes(), p.endpoint.clone())
                     .is_ok()
                     && p.raw_capable
                 {
@@ -1228,17 +1280,21 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
         }
         // Both the authenticated receive path and the playback callback check Gate.
         for _ in 0..64 {
-            let (n, source) = match audio.recv_from(&mut buf) {
+            let (n, source) = match control.recv_audio(&mut buf) {
                 Ok(v) => v,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => return Err("audio_socket_failed".into()),
+                Err(_) => {
+                    control.disable_wifi(shared, "audio_socket_failed");
+                    break;
+                }
             };
-            if n != 688 || source.port() != 3336 {
+            if n != 688 {
                 continue;
             }
-            let Some(p) = peers.values_mut().find(|p| {
-                p.endpoint.ip() == source.ip() && selected.as_deref() == Some(&p.record.device)
-            }) else {
+            let Some(p) = peers
+                .values_mut()
+                .find(|p| p.endpoint == source && selected.as_deref() == Some(&p.record.device))
+            else {
                 continue;
             };
             let h = shared.lock().map_err(|_| "host_lock")?;
@@ -1247,7 +1303,7 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
                 continue;
             }
             if !p.authenticated
-                || !p.wifi_only
+                || !p.runtime_ready
                 || !matches!(p.phase.as_str(), "PAIRED" | "FINALIZED")
                 || !unlocked
                 || !records
@@ -1273,7 +1329,7 @@ fn run(shared: &Arc<Mutex<HostState>>, stop: &AtomicBool, app: &AppHandle) -> Re
     revoke_permissions(&control, &mut peers);
     Ok(())
 }
-fn revoke_permissions(socket: &UdpSocket, peers: &mut HashMap<String, Peer>) {
+fn revoke_permissions(socket: &Mux, peers: &mut HashMap<String, Peer>) {
     for (id, p) in peers {
         if !p.authenticated || p.hseq >= 0xffff_ffef {
             continue;
@@ -1289,7 +1345,7 @@ fn revoke_permissions(socket: &UdpSocket, peers: &mut HashMap<String, Peer>) {
             "X1|G|{id}|{}|{}|{}|{}|{press}|{segment}|0|0|0",
             p.dn, p.hn, p.hseq, p.seq
         );
-        let _ = socket.send_to(sign(&p.record.key, &base).as_bytes(), p.endpoint);
+        let _ = socket.send_to(sign(&p.record.key, &base).as_bytes(), p.endpoint.clone());
     }
 }
 
@@ -1336,8 +1392,42 @@ fn cancel(shared: &Arc<Mutex<HostState>>, app: &AppHandle, notify: bool) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn runtime_requires_committed_matching_transport_and_signed_role() {
+        let now = Instant::now();
+        let mut r = paired_record();
+        r.transport = Transport::Ble;
+        let mut p = peer(r.clone(), now);
+        p.endpoint = Endpoint::Ble {
+            device: r.device.clone(),
+            generation: 4,
+        };
+        let mut records = HashMap::from([(r.device.clone(), r.clone())]);
+        assert!(!p.runtime_allowed(&records));
+        p.authenticated = true;
+        assert!(p.runtime_allowed(&records));
+        p.runtime_ready = false;
+        assert!(!p.runtime_allowed(&records));
+        p.runtime_ready = true;
+        p.phase = "WAIT_FINAL".into();
+        assert!(!p.runtime_allowed(&records));
+        p.phase = "PAIRED".into();
+        records.get_mut(&r.device).unwrap().state = PairState::Prepared;
+        assert!(!p.runtime_allowed(&records));
+        records.insert(r.device.clone(), r.clone());
+        records.get_mut(&r.device).unwrap().transport = Transport::Wifi;
+        assert!(!p.runtime_allowed(&records));
+        records.insert(r.device.clone(), r.clone());
+        records.get_mut(&r.device).unwrap().key[0] ^= 1;
+        assert!(!p.runtime_allowed(&records));
+        records.insert(r.device.clone(), r);
+        p.endpoint = Endpoint::Wifi("127.0.0.1:3334".parse().unwrap());
+        assert!(!p.runtime_allowed(&records));
+    }
+
     fn paired_record() -> Record {
         Record {
+            transport: Transport::Wifi,
             device: "AABBCCDDEEFF".into(),
             pair_id: "pair".into(),
             key: vec![42; 32],
@@ -1350,12 +1440,13 @@ mod tests {
     fn peer(record: Record, now: Instant) -> Peer {
         Peer {
             record,
-            endpoint: "127.0.0.1:3334".parse().unwrap(),
+            endpoint: Endpoint::Wifi("127.0.0.1:3334".parse().unwrap()),
             dn: "dn".into(),
             hn: "hn".into(),
             authenticated: false,
             phase: "PAIRED".into(),
-            wifi_only: true,
+            runtime_ready: true,
+            final_proof: None,
             seq: 0,
             last_state: now,
             last_g: now,
@@ -1394,7 +1485,7 @@ mod tests {
             assert!(!p.raw.desynchronized);
             assert!(!p.runtime_allowed(&records));
         }
-        p.wifi_only = true;
+        p.runtime_ready = true;
         assert!(!p.runtime_allowed(&records));
         records.get_mut(&record.device).unwrap().state = PairState::Paired;
         assert!(p.runtime_allowed(&records));
@@ -1604,9 +1695,9 @@ mod tests {
         };
         assert!(apply(&mut peer, &records, true, Some(&device)).is_empty());
         peer.authenticated = true;
-        peer.wifi_only = false;
+        peer.runtime_ready = false;
         assert!(apply(&mut peer, &records, true, Some(&device)).is_empty());
-        peer.wifi_only = true;
+        peer.runtime_ready = true;
         peer.phase.clear();
         assert!(apply(&mut peer, &records, true, Some(&device)).is_empty());
         peer.phase = "PAIRED".into();

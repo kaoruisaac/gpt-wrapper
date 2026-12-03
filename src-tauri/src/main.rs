@@ -4441,7 +4441,7 @@ fn get_platform_info(webview: Webview) -> Result<PlatformInfo, String> {
     ensure_settings_webview(&webview)?;
     Ok(PlatformInfo {
         os: if cfg!(target_os = "macos") { "macos" } else { "windows" },
-        devices_supported: cfg!(windows),
+        devices_supported: cfg!(any(windows, target_os = "macos")),
         primary_modifier: if cfg!(target_os = "macos") { "Command" } else { "Ctrl" },
     })
 }

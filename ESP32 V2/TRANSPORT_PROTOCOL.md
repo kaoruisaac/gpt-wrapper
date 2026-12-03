@@ -1,0 +1,199 @@
+# ESP32 V2 Wi-Fi + BLE transport (firmware 0.9.0)
+
+## Scope and authorization
+
+One pairing uses exactly one runtime transport. Only the selected, committed,
+authenticated peer may control the app. Both transports enter the same Rust Host,
+raw-button arbitrator, permission leases, P8AU decoder and CPAL bridge. No hotspot,
+Bluetooth audio/HID profile, audio compression, automatic transport fallback,
+extra audio driver, Android support or legacy `esp32/` firmware change is included.
+The virtual microphone remains Windows VB-CABLE / macOS `VB-Cable` (the exact
+Core Audio device name). PCM remains 16 kHz, signed16, mono, 320 samples / 20 ms;
+the bridge retains +12 dB, limiter, jitter buffer and 48 kHz playback.
+
+Decision confirmed by the user on 2026-12-03: macOS preserves its current behavior
+while the screen is locked. Sleep and switching out of the user session revoke
+work. Windows screen lock continues to revoke work. This is the explicit macOS
+exception to the implementation plan's general lock-revocation rule.
+
+## Runtime service and stack
+
+Arduino ESP32 **3.3.12** on **XIAO ESP32S3** ships **NimBLE** (generic ESP32 uses a
+different stack). Runtime uses that core's BLE library and native NimBLE notify
+API, not a second controller/host. The existing WiFiProv Security-1 service is
+stopped and its manager deinitialized before creating the runtime service. No
+controller memory is released, so explicit light-sleep wake can rebuild runtime.
+Services have separate UUIDs and must be rediscovered after the transition;
+Windows explicitly requests uncached service discovery. A cached provisioning
+service or connected peripheral is never sufficient runtime evidence.
+
+| UUID | Direction / role |
+| --- | --- |
+| `9f7a1000-6d36-4b9a-a3e0-38a02a72b901` | Runtime service, version 1 |
+| `9f7a1001-6d36-4b9a-a3e0-38a02a72b901` | Host → device, control write with response |
+| `9f7a1002-6d36-4b9a-a3e0-38a02a72b901` | Device → host, control notification |
+| `9f7a1003-6d36-4b9a-a3e0-38a02a72b901` | Device → host, encrypted audio notification |
+
+Advertisement `GPTW_BLE_<device suffix>` is only a candidate filter for locally
+known BLE records. Neither advertisement, OS peripheral identifier, address,
+connection nor CCCD subscription authenticates a device. Runtime scan/discovery
+and setup operations serialize; established runtime peers retain their workers.
+Reconnect uses bounded 5–30 s backoff, cancellation and fresh session nonces.
+Windows owns and removes ValueChanged / device / GattSession status handlers.
+macOS owns subscription streams and disconnects/unsubscribes on close. A dedicated
+writer prevents GATT write waits from blocking the notification reader. Runtime
+GATT operations time out; individual control writes allow at most 500 ms. Original
+1200 ms permission and 2 s heartbeat deadlines are unchanged.
+
+## Framing: BTF/1
+
+Every characteristic value carries exactly one fragment. No callback chunk is
+interpreted as a complete application message without framing validation.
+All multibyte integers are unsigned big-endian.
+
+| Byte | Content |
+| --- | --- |
+| 0–1 | ASCII `BT` |
+| 2 | Version `1` |
+| 3 | Type: control `1`, encrypted P8AU `2` |
+| 4–7 | Nonzero monotonically allocated message ID, per connection |
+| 8 | Zero-based fragment index |
+| 9 | Fragment count, 1–128 |
+| 10–11 | Total application-message length |
+| 12… | Fragment bytes |
+
+A sender snapshots the actual ATT payload (MTU minus 3) for each message and uses
+`min(255, payload - 12)` fragment data bytes. MTU 247 therefore means at most
+232 fragment data bytes, not one 688-byte audio notification. Audio totals exactly
+688 bytes; the control envelope is bounded to 768 bytes and its inner P6/X1
+packet remains bounded to 512 bytes. Empty, oversized, inconsistent, duplicate,
+stale or conflicting fragments do not reach the packet decoder. Host reassembly
+is connection-local, allows at most four messages, expires after 200 ms, and keeps
+a bounded 256-ID replay window per type. Device writes are ordered by the single
+writer; firmware requires contiguous indices and expires assembly at 200 ms.
+Reconnection discards all assembly state. Notification channels must match the
+framed type.
+
+Control has priority between audio fragments. Firmware keeps a bounded 16-message
+control queue, 32 write-fragment slots and at most **one** encrypted audio frame
+queued or fragmenting. Control overflow closes the session. Native control queues
+also fail closed; audio queues evict old data, reject data older than 100 ms, and
+never grow without bound. Firmware tests the current audio gate and connection
+generation before each fragment. PTT release / Submit / lease expiry close capture
+and discard queued audio; encrypted sequence numbers are consumed on every
+attempt and never reused within session material.
+
+## Authentication and transport binding
+
+Wi-Fi P6/X1/P8AU wire formats and UDP ports are unchanged: Host 3335/3333,
+device 3334/3336. Wi-Fi runtime still requires signed `P6|O|…|W` plus compatible
+X1 and a committed `PAIRED` or `FINALIZED` role. Setup's signed `B` is not runtime.
+
+For BLE derive a 32-byte domain key:
+
+```
+Kble = HMAC-SHA256(pairKey, UTF8("GPTW-BLE-runtime-v1|device|pairId"))
+```
+
+Here `device` and `pairId` are their actual canonical wire values, separated by
+literal pipes. Every BLE control message is the canonical signed P6/X1 packet
+inside another HMAC envelope:
+
+```
+BT1|runtime|pairId|<complete inner signed packet>|hex(HMAC-SHA256(Kble, preceding bytes))
+```
+
+Only the bounded BLE envelope verifier permits 768 bytes; the original Wi-Fi
+verifier stays at 512. BLE still performs fresh P6 challenge/proof/ack, session
+heartbeat, X1 raw capability, reliable control ACK and permission leases. Signed
+runtime heartbeat role is `L`; X1 V/R uses `ble1|runtime` instead of UDP ports.
+BLE audio uses the original P8AU HKDF/AES-256-GCM construction with `Kble` as input
+key and the existing device + fresh deviceNonce + fresh hostNonce context. This
+binds control and audio to the transport/domain/version/pair and fresh session.
+AES-GCM validation and replay checks run after complete frame assembly. BLE link
+encryption is not a substitute for application authentication or P8AU encryption.
+
+## Pairing and finalize proof
+
+HELLO adds `bleRuntime1`; an older HELLO without it offers only Wi-Fi. Security-1,
+physical IDENTIFY, random BEGIN key/transaction and durable PREPARE → COMMIT →
+FINALIZE remain shared. Bluetooth selection never calls HOST_CONFIG, prov-config,
+SSID scanning or saved-password retrieval.
+
+Within the encrypted setup RPC:
+
+1. `SELECT_BLE {version:1,hostNonce}` returns fresh `deviceNonce` and a signed
+   `BTSET1|D|device|pairId|ble|1|deviceNonce|hostNonce` proof.
+2. Host verifies it and sends `BLE_PROOF {deviceNonce,hostNonce,proof}` with signed
+   `BTSET1|H|device|pairId|ble|1|deviceNonce|hostNonce`.
+3. Device verifies it, enables candidate authentication/version state, and returns
+   signed `BTSET1|A|…` acknowledgement. Only then may PREPARE accept these nonces.
+4. Desktop persists a candidate before COMMIT and marks uncertainty **before**
+   sending COMMIT. COMMIT/FINALIZE ambiguity never permits CANCEL or retry.
+5. FINALIZE persists PAIRED and keeps its original setup nonces in RAM. Firmware
+   exits enrollment, disables Wi-Fi/UDP and advertises the distinct runtime service.
+6. Desktop closes setup and reconnects/subscribes, then performs fresh P6/X1.
+   The signed runtime `X1|F|device|newDeviceNonce|newHostNonce|pairId|finalDeviceNonce|finalHostNonce`
+   carries the original finalization nonces. Only matching transaction, original
+   nonces, **new** runtime nonces, fresh FINALIZED evidence and ready runtime role
+   allow the desktop's atomic promotion to Paired. GATT connected alone cannot.
+
+The BLE transition allows 60 seconds for bounded discovery/backoff; this changes
+only the pairing deadline, not runtime authorization leases. Wi-Fi retains its
+15-second signed FINALIZED/W completion and exact original session nonces. A lost
+FINALIZE RPC reply can be recovered only by the matching transport's proof. A
+reboot loses the in-memory finalization proof; pending desktop data quarantines,
+and uncertain enrollment requires physical reset instead of guessing success.
+
+## Storage and downgrade
+
+Desktop store schema stays 1, with an explicit `transport` enum (`wifi`, `ble`).
+Missing transport defaults to Wi-Fi. Unknown enum/schema or malformed records fail
+closed. Device ID, keys, pair ID, name, selected state, candidate quarantine,
+DPAPI/Keychain encryption and atomic save remain intact. Serialization always
+includes transport, so an old app with deny_unknown_fields rejects newly written
+stores rather than treating BLE as Wi-Fi. Back up the app configuration before
+downgrading; old apps are not promised new-store compatibility.
+
+Firmware reads the exact legacy schema-1 PairRecord blob and loads valid existing
+PAIRED data as Wi-Fi without reset or an NVS rewrite. New saves use one atomic
+schema-2 blob: native PairHeader (schema/state/key/transaction/transport) followed
+by wifi_config_t only for Wi-Fi. BLE blobs omit credentials and never call
+esp_wifi_get_config. Length, schema, enum, state, transaction and nonzero key are
+validated; corrupt/unknown data does not become a runtime pair. Reset markers and
+physical PTT+Submit 5-second reset remain; reset initializes Wi-Fi briefly if
+needed to clear saved credentials. Firmware downgrade cannot read schema 2;
+use physical reset and re-pair if downgrading. Never use Erase All Flash merely
+for this upgrade.
+
+## Power and verification boundary
+
+Wi-Fi retains 5-second minimum modem sleep, 30-minute explicit light sleep,
+GPIO1/2/4 EXT1 wake, dropped wake press and 600 ms Ready LED. BLE leaves Wi-Fi and
+both UDP sockets off during normal runtime, keeps its established link in 5-second
+standby (no unverified forced interval policy), and explicitly stops NimBLE and
+controller before 30-minute sleep. Failed radio shutdown aborts sleep. Wake rebuilds
+the selected transport, authenticates afresh, waits for stable all-released input,
+and accepts only a fresh press. PDM remains on demand, with idle clock low,
+settle/discard and grant-boundary cleaning. The microphone rail is not switched.
+
+Compilation and unit tests do not establish hardware goodput or audio quality.
+Final Windows + Apple Silicon + XIAO acceptance must measure sustained 50 frames/s
+plus control/fragment overhead, actual MTU, drops, jitter, control latency and first
+usable capture (<200 ms target, <500 ms maximum when already ready). No reduced
+PCM rate, compression or Wi-Fi fallback is substituted if these fail. See the
+README's final acceptance checklist.
+
+## Implementation validation (2026-12-03)
+
+- Windows native `cargo test --locked`: 202 passed, 1 existing real-driver probe ignored.
+- Apple Silicon native `cargo test --locked`: 203 passed, 1 existing real-driver probe ignored;
+  executed against an isolated copy of the same source snapshot, without editing the Mac working tree.
+- Node regression suite: 60 passed. TypeScript check and Settings production build passed.
+- Arduino ESP32 3.3.12 normal firmware compile passed with the documented USB CDC FQBN:
+  1,284,996 bytes flash (38%), 55,220 bytes global RAM (16%). No upload was performed.
+- SDK/developer-document assessment: no SDK version was upgraded. `futures-util` and
+  `windows-future` are now explicit dependencies already present in the lockfile;
+  this protocol document and the firmware README cover the new native integration.
+- No BLE radio/audio, pairing, upgrade, throughput, latency or power hardware acceptance
+  is claimed. Perform the complete final checklist in the README on both platforms.

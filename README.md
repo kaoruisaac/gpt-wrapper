@@ -195,11 +195,23 @@ The ChatGPT Web DOM is not a public API, so its adapter selectors may need maint
 
 ## Optional ESP32 device integration
 
+ESP32 V2 firmware **0.9.0** supports an explicit **Wi-Fi or Bluetooth (BLE)**
+runtime transport on Windows and macOS Apple Silicon. Add Device uses BLE
+Security-1 and physical confirmation, then preselects BLE on capable firmware;
+Wi-Fi keeps its scan/manual/password-consent flow. BLE runtime needs no SSID,
+router, IP address or host Wi-Fi. Only the selected, committed and authenticated
+pair can control the app; the P8AU virtual-microphone bridge, PCM specification and
+all existing button behavior are shared. No hotspot or automatic fallback is added.
+See [V2 build, migration, upload and final acceptance](ESP32%20V2/README.md) and
+[the transport protocol](ESP32%20V2/TRANSPORT_PROTOCOL.md). Existing V2 Wi-Fi pairs
+load without re-pairing. Dual-transport real-hardware acceptance is pending;
+previous successful Wi-Fi acceptance below does not establish BLE performance.
+
 Settings → Devices now contains the ESP32 Add Device wizard: BLE Security-1, physical identification, Wi-Fi scan/manual entry, separate password consent, built-in Rust Host authentication, and two-sided persistent commit. The user confirmed successful full real-device connection, automatic recovery after fully quitting/reopening the app, and recovery after ESP32 power cycling on 2026-10-16. Fault scenarios and the remaining hardware acceptance checks are still pending. See [firmware build, flash approval and pairing instructions](esp32/README.md). Phase 3 now includes authenticated X1 PTT/Submit/Combo, P8AU AES-GCM microphone transport, the built-in Rust CABLE bridge, and a per-Dictation WebView route lease. Firmware 0.3.0 was uploaded with explicit approval on 2026-10-16; flash hashes, crypto self-test and PDM startup passed. The user confirmed successful real App × ESP32 × ChatGPT speech transcription and Submit on 2026-10-16. Remaining Combo, fault recovery, routing and acceptance scenarios are pending; Phase 3 is not fully signed off. Pairing alone never opens the audio gate. Keyboard PTT, Explicit Submit, tabs, bookmarks, tray/standby and normal microphone selection remain available without an ESP32 or VB-CABLE.
 
-**Deprecated Android prototype:** The `android/` project is retained for historical reference only and is no longer an actively supported controller. See [Android legacy README](android/README.md). The Android Bluetooth Controller has been retired. The app no longer starts its GATT central, receives Android control events or exposes its Scan/Approve/Disconnect/Forget/Enable commands. An existing private `ble-controller.json` is left on disk but is never read or used. Windows Bluetooth bonds are left intact. ESP32 provisioning uses its own Protocomm protocol and scans only after Add Device.
+**Deprecated Android prototype:** The `android/` project is retained for historical reference only and is no longer an actively supported controller. See [Android legacy README](android/README.md). The Android Bluetooth Controller has been retired. The app no longer starts its GATT central, receives Android control events or exposes its Scan/Approve/Disconnect/Forget/Enable commands. An existing private `ble-controller.json` is left on disk but is never read or used. Windows Bluetooth bonds are left intact. ESP32 provisioning uses its own Protocomm protocol after Add Device; the separate BLE runtime manager scans only for known BLE pairing candidates.
 
-ESP32 records are stored under the current user's app configuration directory. Windows uses `esp32-pairs.dpapi` with DPAPI. macOS uses `esp32-pairs.sealed` with a key in the current user's Keychain. On macOS you can enter Wi-Fi details manually if the current network or its saved password is unavailable. Pending transactions are quarantined after restart. An uncertain result requires a physical five-second reset and re-pairing. Forget clears only the local record. The Receiver exclusively reserves UDP 3335/3333. Devices reports a port conflict and offers a retry. A reproducible public OpenSSL Security-1 fixture is generated with `node scripts/esp32-security1-fixture.cjs`.
+ESP32 records are stored under the current user's app configuration directory. Windows uses `esp32-pairs.dpapi` with DPAPI. macOS uses `esp32-pairs.sealed` with a key in the current user's Keychain. On macOS you can enter Wi-Fi details manually if the current network or its saved password is unavailable. Pending transactions are quarantined after restart. An uncertain result requires a physical five-second reset and re-pairing. Forget clears only the local record. Wi-Fi exclusively reserves UDP 3335/3333; a bind failure is reported with retry and does not prevent BLE operation. BLE errors likewise do not stop Wi-Fi peers. A reproducible public OpenSSL Security-1 fixture is generated with `node scripts/esp32-security1-fixture.cjs`.
 
 The ESP32 security model is for personal use: Security-1 uses a shared fixed PoP
 automatically supplied by the App. It cannot provide production-grade device

@@ -1,10 +1,12 @@
 mod audio;
 mod ble;
+mod ble_frame;
 mod control;
 mod host;
 mod lifecycle;
 pub mod runtime;
 mod store;
+mod transport;
 #[cfg(windows)]
 mod wifi;
 #[cfg(target_os = "macos")]
@@ -27,7 +29,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use store::{PairState, Record, Store};
+use store::{PairState, Record, Store, Transport};
 use tauri::{AppHandle, Manager, Webview};
 use wire::*;
 use zeroize::Zeroize;
@@ -50,6 +52,8 @@ enum WizardStage {
     Securing,
     Identify,
     Wifi,
+    Transport,
+    WaitingRuntime,
     Connecting,
     Discovering,
     Authenticating,
@@ -69,6 +73,8 @@ impl WizardStage {
             Self::Securing => "securing",
             Self::Identify => "identify",
             Self::Wifi => "wifi",
+            Self::Transport => "transport",
+            Self::WaitingRuntime => "waiting_runtime",
             Self::Connecting => "connecting",
             Self::Discovering => "discovering",
             Self::Authenticating => "authenticating",
@@ -90,6 +96,8 @@ impl From<&str> for WizardStage {
             "securing" => Self::Securing,
             "identify" => Self::Identify,
             "wifi" => Self::Wifi,
+            "transport" => Self::Transport,
+            "waiting_runtime" => Self::WaitingRuntime,
             "connecting" => Self::Connecting,
             "discovering" => Self::Discovering,
             "authenticating" => Self::Authenticating,
@@ -128,6 +136,8 @@ struct Wizard {
     stage: WizardStage,
     targets: Vec<ble::Target>,
     networks: Vec<Value>,
+    ble_runtime: bool,
+    transport: Transport,
     error: Option<DeviceError>,
     needs_physical_reset: bool,
 }
@@ -187,7 +197,8 @@ impl Devices {
                             h.records.get(id).is_some_and(|r| {
                                 h.evidence.get(id).is_some_and(|p| {
                                     p.pair_id == r.pair_id
-                                        && p.wifi_only
+                                        && p.transport == r.transport
+                                        && p.runtime_ready
                                         && matches!(p.phase.as_str(), "PAIRED" | "FINALIZED")
                                         && p.seen.elapsed() < Duration::from_secs(2)
                                 })
@@ -328,7 +339,9 @@ impl Engine {
             if let Some(c) = &self.candidate {
                 h.records.remove(&c.device);
             }
-            h.evidence.clear();
+            if let Some(c) = &self.candidate {
+                h.evidence.remove(&c.device);
+            }
         }
         self.stage(if uncertain { "requires_reset" } else { "error" });
         if let Some(w) = &mut self.wizard {
@@ -379,11 +392,12 @@ impl Engine {
                 .and_then(|h| h.evidence.get(&r.device))
                 .is_some_and(|p| {
                     p.pair_id == r.pair_id
+                        && p.transport == r.transport
                         && matches!(p.phase.as_str(), "PAIRED" | "FINALIZED")
-                        && p.wifi_only
+                        && p.runtime_ready
                         && p.seen.elapsed() < Duration::from_secs(2)
                 });
-            devices.push(json!({"id":r.device,"name":r.name,"ssid":r.ssid,"pair":"Paired","selected":self.store.data.selected.as_ref()==Some(&r.device),"hostAuth":online,"error":h.as_ref().and_then(|h|if self.store.data.selected.as_ref()==Some(&r.device){h.runtime.route_error.clone()}else{None}),"link":if online{"Online"}else{"Offline"}}));
+            devices.push(json!({"id":r.device,"name":r.name,"ssid":r.ssid,"transport":r.transport,"gatt":h.as_ref().and_then(|h|h.ble_status.get(&r.device)),"pair":"Paired","selected":self.store.data.selected.as_ref()==Some(&r.device),"hostAuth":online,"error":h.as_ref().and_then(|h|if self.store.data.selected.as_ref()==Some(&r.device){h.runtime.route_error.clone()}else{None}),"link":if online{"Online"}else{"Offline"}}));
         }
         for r in self
             .store
@@ -392,7 +406,7 @@ impl Engine {
             .values()
             .filter(|r| !self.store.data.pairs.contains_key(&r.device))
         {
-            devices.push(json!({"id":r.device,"name":r.name,"ssid":r.ssid,"pair":"Quarantined","selected":false,"hostAuth":false,"link":"Offline"}));
+            devices.push(json!({"id":r.device,"name":r.name,"ssid":r.ssid,"transport":r.transport,"gatt":h.as_ref().and_then(|h|h.ble_status.get(&r.device)),"pair":"Quarantined","selected":false,"hostAuth":false,"link":"Offline"}));
         }
         Snapshot {
             revision: self.revision,
@@ -410,16 +424,27 @@ impl Engine {
             selected_id: self.store.data.selected.clone(),
             devices,
             wizard: self.wizard.clone(),
-            error: self.store_error.clone().or_else(|| {
-                if !self.store.data.candidates.is_empty() && self.wizard.is_none() {
-                    Some(
+            error: self
+                .store_error
+                .clone()
+                .or_else(|| {
+                    h.as_ref().and_then(|h| {
+                        h.wifi_error
+                            .clone()
+                            .map(|e| format!("Wi-Fi receiver: {e}"))
+                            .or_else(|| h.ble_error.clone().map(|e| format!("BLE: {e}")))
+                    })
+                })
+                .or_else(|| {
+                    if !self.store.data.candidates.is_empty() && self.wizard.is_none() {
+                        Some(
                         "上次配對未完成：先在裝置同按雙鍵五秒重置，再忘記該筆本機記錄後重新新增。"
                             .into(),
                     )
-                } else {
-                    None
-                }
-            }),
+                    } else {
+                        None
+                    }
+                }),
         }
     }
     fn setup(&mut self, op: &str, args: Value) -> Result<Value, String> {
@@ -496,6 +521,8 @@ impl Engine {
                     stage: "search".into(),
                     targets: Vec::new(),
                     networks: Vec::new(),
+                    ble_runtime: false,
+                    transport: Transport::Wifi,
                     error: None,
                     needs_physical_reset: false,
                 });
@@ -549,6 +576,15 @@ impl Engine {
                 if !hello["tx"].is_null() {
                     return Err("existing_device_transaction_reset_required".into());
                 }
+                let capable = d["capabilities"]
+                    .as_array()
+                    .is_some_and(|caps| caps.iter().any(|c| c == "bleRuntime1"));
+                self.wizard.as_mut().unwrap().ble_runtime = capable;
+                self.wizard.as_mut().unwrap().transport = if capable {
+                    Transport::Ble
+                } else {
+                    Transport::Wifi
+                };
                 self.setup("IDENTIFY", json!({}))?;
                 self.stage("identify");
             }
@@ -558,12 +594,80 @@ impl Engine {
                 self.setup("IDENTIFY", json!({}))?;
                 self.stage("identify");
             }
+            "transport_wifi" if current == "transport" => {
+                self.wizard.as_mut().unwrap().transport = Transport::Wifi;
+                self.stage("wifi");
+            }
+            "configure_ble" if current == "transport" => {
+                if !self.wizard.as_ref().unwrap().ble_runtime {
+                    return Err("E21_ble_firmware_upgrade_required".into());
+                }
+                let begin = self.setup("BEGIN", json!({}))?;
+                let tx = begin["tx"]
+                    .as_str()
+                    .ok_or("missing_transaction")?
+                    .to_owned();
+                unhex(&tx, 16)?;
+                let key = unhex(begin["data"]["key"].as_str().ok_or("missing_pair_key")?, 32)?;
+                self.link.as_mut().ok_or("ble_disconnected")?.tx = Some(tx.clone());
+                let device = self
+                    .wizard
+                    .as_ref()
+                    .unwrap()
+                    .target_id
+                    .clone()
+                    .ok_or("missing_device")?;
+                let c = Record {
+                    transport: Transport::Ble,
+                    device: device.clone(),
+                    pair_id: tx,
+                    key,
+                    ssid: String::new(),
+                    name: format!("ESP32 {}", &device[6..]),
+                    state: PairState::Prepared,
+                };
+                self.candidate = Some(c.clone());
+                self.wizard.as_mut().unwrap().transport = Transport::Ble;
+                let hn = hex(&random::<8>());
+                let response = self.setup("SELECT_BLE", json!({"version":1,"hostNonce":hn}))?;
+                let dn = response["data"]["deviceNonce"]
+                    .as_str()
+                    .ok_or("missing_device_nonce")?
+                    .to_owned();
+                unhex(&dn, 8)?;
+                let context = format!("{}|{}|ble|1|{dn}|{hn}", c.device, c.pair_id);
+                let expected = format!("BTSET1|D|{context}");
+                let proof = response["data"]["proof"]
+                    .as_str()
+                    .ok_or("missing_ble_proof")?;
+                if verified(&c.key, proof).is_none_or(|f| f.join("|") != expected) {
+                    return Err("E12_ble_candidate_proof".into());
+                }
+                let response=self.setup("BLE_PROOF",json!({"deviceNonce":dn,"hostNonce":hn,"proof":sign(&c.key,&format!("BTSET1|H|{context}"))}))?;
+                let proof = response["data"]["proof"]
+                    .as_str()
+                    .ok_or("missing_ble_ack")?;
+                if verified(&c.key, proof)
+                    .is_none_or(|f| f.join("|") != format!("BTSET1|A|{context}"))
+                {
+                    return Err("E12_ble_candidate_ack".into());
+                }
+                self.host
+                    .lock()
+                    .map_err(|_| "host_lock")?
+                    .records
+                    .insert(device, c);
+                self.commit_candidate(dn, hn)?;
+                // End setup before scanning runtime; existing peers continue in their own workers.
+                self.link = None;
+                self.stage("waiting_runtime");
+            }
             "scan_wifi" if current == "wifi" => {
                 let networks = self.scan_wifi()?;
                 self.wizard.as_mut().unwrap().networks = networks;
             }
             "configure_wifi" if current == "wifi" => {
-                if !self.host.lock().map_err(|_| "host_lock")?.ready {
+                if !self.host.lock().map_err(|_| "host_lock")?.wifi_ready {
                     return Err("receiver_not_ready_retry".into());
                 }
                 if a.args["consent"] != true {
@@ -607,6 +711,7 @@ impl Engine {
                         .clone()
                         .ok_or("missing_device")?;
                     let r = Record {
+                        transport: Transport::Wifi,
                         device: device.clone(),
                         pair_id: tx,
                         key,
@@ -746,6 +851,19 @@ impl Engine {
                     args: json!({}),
                 });
             }
+            "back"
+                if current == "transport"
+                    || (current == "wifi"
+                        && self.wizard.as_ref().is_some_and(|w| w.ble_runtime)
+                        && self.candidate.is_none()) =>
+            {
+                if current == "transport" {
+                    self.setup("IDENTIFY", json!({}))?;
+                    self.stage("identify");
+                } else {
+                    self.stage("transport");
+                }
+            }
             "back" if current == "identify" => {
                 self.link = None;
                 self.wizard.as_mut().unwrap().target_id = None;
@@ -878,6 +996,32 @@ impl Engine {
         }
         Ok(networks)
     }
+    fn commit_candidate(&mut self, dn: String, hn: String) -> Result<(), String> {
+        self.finalize_nonces = Some((dn.clone(), hn.clone()));
+        let args = json!({"deviceNonce":dn,"hostNonce":hn});
+        self.stage("preparing");
+        if self.setup("PREPARE", args.clone())?["result"] != "DEVICE_PREPARED" {
+            return Err("prepare_not_confirmed".into());
+        }
+        let c = self.candidate.as_ref().ok_or("missing_candidate")?;
+        let mut next = self.store.data.clone();
+        next.candidates.insert(c.device.clone(), c.clone());
+        self.store.save(next)?;
+        self.stage("committing");
+        self.candidate.as_mut().unwrap().state = PairState::CommittedWaitFinal;
+        if self.setup("COMMIT", args.clone())?["result"] != "DEVICE_SAVED" {
+            return Err("commit_not_confirmed".into());
+        }
+        let c = self.candidate.as_ref().unwrap();
+        let mut next = self.store.data.clone();
+        next.candidates.insert(c.device.clone(), c.clone());
+        self.store.save(next)?;
+        self.finalized = true;
+        if self.setup("FINALIZE", args).is_err() {
+            self.pairing_log("finalize_reply_unconfirmed; awaiting signed transport proof");
+        }
+        Ok(())
+    }
     fn tick(&mut self) -> Result<(), String> {
         let stage = self
             .wizard
@@ -887,11 +1031,16 @@ impl Engine {
             .to_owned();
         if !matches!(
             stage.as_str(),
-            "identify" | "connecting" | "discovering" | "authenticating" | "waiting_wifi_only"
+            "identify"
+                | "connecting"
+                | "discovering"
+                | "authenticating"
+                | "waiting_wifi_only"
+                | "waiting_runtime"
         ) {
             return Ok(());
         }
-        if stage == "waiting_wifi_only" {
+        if matches!(stage.as_str(), "waiting_wifi_only" | "waiting_runtime") {
             let c = self.candidate.as_ref().ok_or("missing_candidate")?;
             let proven = self
                 .host
@@ -902,11 +1051,9 @@ impl Engine {
                 .is_some_and(|p| {
                     p.pair_id == c.pair_id
                         && p.phase == "FINALIZED"
-                        && self
-                            .finalize_nonces
-                            .as_ref()
-                            .is_some_and(|(dn, hn)| *dn == p.dn && *hn == p.hn)
-                        && p.wifi_only
+                        && p.transport == c.transport
+                        && completion_nonces(c.transport, self.finalize_nonces.as_ref(), p)
+                        && p.runtime_ready
                         && p.seen.elapsed() < Duration::from_secs(2)
                 });
             if proven {
@@ -935,13 +1082,19 @@ impl Engine {
                 self.stage("done");
                 return Ok(());
             }
-            if self.stage_at.elapsed() > Duration::from_secs(15) {
+            if self.stage_at.elapsed()
+                > Duration::from_secs(if c.transport == Transport::Ble {
+                    60
+                } else {
+                    15
+                })
+            {
                 let status = self.host.lock().ok().and_then(|h| {
                     h.evidence.get(&c.device).map(|p| {
                         (
                             p.pair_id == c.pair_id,
                             p.phase == "FINALIZED",
-                            p.wifi_only,
+                            p.runtime_ready,
                             self.finalize_nonces
                                 .as_ref()
                                 .is_some_and(|(dn, hn)| *dn == p.dn && *hn == p.hn),
@@ -983,7 +1136,11 @@ impl Engine {
         }
         if stage == "identify" {
             if response["stage"] == "wifi" {
-                self.stage("wifi");
+                self.stage(if self.wizard.as_ref().unwrap().ble_runtime {
+                    "transport"
+                } else {
+                    "wifi"
+                });
             }
             return Ok(());
         }
@@ -1001,38 +1158,21 @@ impl Engine {
             .get(&c.device)
             .cloned();
         if let Some(p) = evidence.filter(|p| p.pair_id == c.pair_id && p.phase == "CANDIDATE") {
-            self.finalize_nonces = Some((p.dn.clone(), p.hn.clone()));
-            let args = json!({"deviceNonce":p.dn,"hostNonce":p.hn});
-            self.stage("preparing");
-            let r = self.setup("PREPARE", args.clone())?;
-            if r["result"] != "DEVICE_PREPARED" {
-                return Err("prepare_not_confirmed".into());
-            }
-            let c = self.candidate.as_ref().unwrap();
-            let mut next = self.store.data.clone();
-            next.candidates.insert(c.device.clone(), c.clone());
-            self.store.save(next)?;
-            self.stage("committing");
-            // Mark uncertainty before sending COMMIT, including failures while reading its reply.
-            self.candidate.as_mut().unwrap().state = PairState::CommittedWaitFinal;
-            let r = self.setup("COMMIT", args.clone())?;
-            if r["result"] != "DEVICE_SAVED" {
-                return Err("commit_not_confirmed".into());
-            }
-            let c = self.candidate.as_ref().unwrap();
-            let mut next = self.store.data.clone();
-            next.candidates.insert(c.device.clone(), c.clone());
-            self.store.save(next)?;
-            self.finalized = true;
-            // A lost BLE reply may be recovered only by signed FINALIZED + W.
-            // Keep the diagnostic even when Wi-Fi evidence later proves success.
-            if self.setup("FINALIZE", args).is_err() {
-                self.pairing_log("finalize_reply_unconfirmed; awaiting signed wifi proof");
-            }
+            self.commit_candidate(p.dn, p.hn)?;
             self.stage("waiting_wifi_only");
         }
         Ok(())
     }
+}
+fn completion_nonces(
+    transport: Transport,
+    expected: Option<&(String, String)>,
+    p: &host::Evidence,
+) -> bool {
+    expected.is_some_and(|(dn, hn)| match transport {
+        Transport::Wifi => p.dn == *dn && p.hn == *hn && p.final_proof.is_none(),
+        Transport::Ble => p.final_proof.as_ref() == expected && p.dn != *dn && p.hn != *hn,
+    })
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1155,6 +1295,7 @@ mod tests {
             std::env::temp_dir().join(format!("gptw-transaction-test-{}", uuid::Uuid::new_v4()));
         let mut store = Store::load(root.join("pairs.bin")).unwrap();
         let old = Record {
+            transport: Transport::Wifi,
             device: "AABBCCDDEEFF".into(),
             pair_id: "01".repeat(16),
             key: vec![1; 32],
@@ -1163,6 +1304,7 @@ mod tests {
             state: PairState::Paired,
         };
         let candidate = Record {
+            transport: Transport::Wifi,
             device: old.device.clone(),
             pair_id: "02".repeat(16),
             key: vec![2; 32],
@@ -1188,6 +1330,8 @@ mod tests {
                     stage: "waiting_wifi_only".into(),
                     targets: Vec::new(),
                     networks: Vec::new(),
+                    ble_runtime: false,
+                    transport: Transport::Wifi,
                     error: None,
                     needs_physical_reset: false,
                 }),
@@ -1207,17 +1351,63 @@ mod tests {
             dn: "11".repeat(8),
             hn: "22".repeat(8),
             phase: "FINALIZED".into(),
-            wifi_only: true,
+            runtime_ready: true,
+            transport: Transport::Wifi,
+            final_proof: None,
             seen: Instant::now(),
         }
     }
+    #[test]
+    fn ble_completion_requires_transaction_role_original_finalization_and_fresh_new_session() {
+        for failure in 0..8 {
+            let mut f = fixture();
+            let e = &mut f.engine;
+            e.candidate.as_mut().unwrap().transport = Transport::Ble;
+            e.wizard.as_mut().unwrap().stage = "waiting_runtime".into();
+            let mut p = evidence();
+            p.transport = Transport::Ble;
+            p.final_proof = e.finalize_nonces.clone();
+            p.dn = "33".repeat(8);
+            p.hn = "44".repeat(8);
+            match failure {
+                1 => p.transport = Transport::Wifi,
+                2 => p.pair_id = "99".repeat(16),
+                3 => p.final_proof = Some(("55".repeat(8), "66".repeat(8))),
+                4 => p.final_proof = None,
+                5 => p.phase = "PAIRED".into(),
+                6 => p.runtime_ready = false,
+                7 => p.seen = Instant::now() - Duration::from_secs(3),
+                _ => {}
+            }
+            e.host
+                .lock()
+                .unwrap()
+                .evidence
+                .insert("AABBCCDDEEFF".into(), p);
+            e.tick().unwrap();
+            assert_eq!(
+                e.wizard.as_ref().unwrap().stage.as_str(),
+                if failure == 0 {
+                    "done"
+                } else {
+                    "waiting_runtime"
+                }
+            );
+        }
+        let mut p = evidence();
+        p.transport = Transport::Ble;
+        let expected = (p.dn.clone(), p.hn.clone());
+        p.final_proof = Some(expected.clone());
+        assert!(!completion_nonces(Transport::Ble, Some(&expected), &p));
+    }
+
     #[test]
     fn completion_requires_both_proofs_and_exact_session() {
         let mut f = fixture();
         let e = &mut f.engine;
         let mut cases = Vec::new();
         let mut p = evidence();
-        p.wifi_only = false;
+        p.runtime_ready = false;
         cases.push(p);
         let mut p = evidence();
         p.phase = "PAIRED".into();

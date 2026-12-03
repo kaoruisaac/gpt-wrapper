@@ -7,6 +7,14 @@ use std::{
 };
 use zeroize::Zeroize;
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    #[default]
+    Wifi,
+    Ble,
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum PairState {
@@ -18,6 +26,8 @@ pub enum PairState {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Record {
+    #[serde(default)]
+    pub transport: Transport,
     pub device: String,
     pub pair_id: String,
     pub key: Vec<u8>,
@@ -153,7 +163,16 @@ impl Store {
                 .pairs
                 .values()
                 .chain(data.candidates.values())
-                .any(|r| r.key.len() != 32 || r.pair_id.len() != 32 || r.device.len() != 12)
+                .any(|r| {
+                    r.key.len() != 32
+                        || super::wire::unhex(&r.pair_id, 16).is_err()
+                        || r.device.len() != 12
+                        || !r
+                            .device
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+                        || (r.transport == Transport::Ble && !r.ssid.is_empty())
+                })
         {
             return Err("invalid_pair_store".into());
         }
@@ -278,12 +297,46 @@ fn store_key(path: &Path, _encrypt: bool) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     #[test]
+    fn schema1_missing_transport_migrates_wifi_and_unknown_transport_fails_closed() {
+        let legacy = serde_json::json!({"device":"AABBCCDDEEFF","pairId":"01".repeat(16),"key":vec![7;32],"ssid":"existing","name":"keep","state":"PAIRED"});
+        let r: Record = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(r.transport, Transport::Wifi);
+        assert_eq!(r.ssid, "existing");
+        assert_eq!(r.key, vec![7; 32]);
+        let mut future = legacy;
+        future["transport"] = serde_json::json!("bluetooth_audio");
+        assert!(serde_json::from_value::<Record>(future).is_err());
+        let mut ble = r.clone();
+        ble.transport = Transport::Ble;
+        ble.ssid.clear();
+        let value = serde_json::to_value(&ble).unwrap();
+        assert_eq!(value["transport"], "ble");
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct OldRecord {
+            device: String,
+            pair_id: String,
+            key: Vec<u8>,
+            ssid: String,
+            name: String,
+            state: PairState,
+        }
+        assert!(serde_json::from_value::<OldRecord>(value.clone()).is_err());
+        assert_eq!(
+            serde_json::from_value::<Record>(value).unwrap().transport,
+            Transport::Ble
+        );
+    }
+
+    #[test]
     fn current_user_protection_and_pending_quarantine() {
         let root = std::env::temp_dir().join(format!("gptw-pair-test-{}", uuid::Uuid::new_v4()));
         let path = root.join("pairs.bin");
         let mut s = Store::load(path.clone()).unwrap();
         let mut next = s.data.clone();
         let r = Record {
+            transport: Transport::Wifi,
             device: "AABBCCDDEEFF".into(),
             pair_id: "01".repeat(16),
             key: vec![37; 32],

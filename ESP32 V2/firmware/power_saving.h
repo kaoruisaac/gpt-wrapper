@@ -38,6 +38,7 @@ bool pairedPowerRuntime(){
 }
 
 bool applyModemSleep(bool enabled,uint32_t now){
+  if(record.transport==RuntimeTransport::Ble){modemSleep=false;policyFailed=false;return true;}
   if(modemSleep==enabled&&!policyFailed)return true;
   if(policyFailed&&now-lastPolicyFailure<WIFI_PS_RETRY_MS)return false;
   if(!WiFi.setSleep(enabled?WIFI_PS_MIN_MODEM:WIFI_PS_NONE)){
@@ -55,6 +56,7 @@ void updatePowerInput(uint32_t now,uint8_t mask){
   const bool active=mask||previousButtonMask||ptt||submit||switchTabPressed;
   previousButtonMask=mask;
   if(active||!pairedPowerRuntime())lastButtonActivity=now;
+  if(record.transport==RuntimeTransport::Ble&&active&&powerState==PowerState::Standby)setPowerState(PowerState::Active,"Active (BLE)");
   if((active||!pairedPowerRuntime()||runtimeInputInhibited||policyFailed)&&
      (modemSleep||policyFailed)&&applyModemSleep(false,now)&&!runtimeInputInhibited){
     setPowerState(PowerState::Active,"Active");
@@ -63,7 +65,7 @@ void updatePowerInput(uint32_t now,uint8_t mask){
 
 bool armAfterWake(uint32_t now,uint8_t mask){
   if(mask||now-lastButtonActivity<BUTTON_RELEASE_MS||pairedStaNeedsConfig||modemSleep||policyFailed||
-     WiFi.status()!=WL_CONNECTED||!udpOn||!authenticated||!versionOK||!rawHost)return false;
+     !runtimeTransportReady()||!authenticated||!versionOK||!rawHost)return false;
   runtimeInputInhibited=false;
   runtimeArmed=true;
   submitArmed=true;
@@ -179,7 +181,7 @@ void updatePowerIdle(uint32_t now){
     // drops the two coalescing slots, clears raw evidence and retires the nonce.
     revoke();
   }else if(idle>=STANDBY_AFTER_IDLE_MS&&powerState==PowerState::Active&&
-           WiFi.status()==WL_CONNECTED&&!readButtonMask()&&applyModemSleep(true,now)){
+           runtimeTransportReady()&&!readButtonMask()&&applyModemSleep(true,now)){
     setPowerState(PowerState::Standby,"Standby");
   }
 }
@@ -208,12 +210,15 @@ void serviceSleepPreparation(){
   const bool autoReconnect=WiFi.getAutoReconnect();
   WiFi.setAutoReconnect(false);
   resetRuntimeNetwork();
+  const bool bleMode=record.transport==RuntimeTransport::Ble;
+  const bool bleStopped=!bleMode||stopRuntimeBle();
   const bool wifiStopped=WiFi.mode(WIFI_OFF)&&WiFi.getMode()==WIFI_OFF;
+  if(!bleStopped)Serial.println("[POWER] BLE stop failed; aborting sleep");
   if(!wifiStopped)Serial.println("[POWER] Wi-Fi stop failed");
 
   bool attemptedSleep=false;
   esp_err_t sleepResult=ESP_FAIL;
-  if(wifiStopped&&!pressedDuringPreparation()){
+  if(wifiStopped&&bleStopped&&!pressedDuringPreparation()){
     digitalWrite(LED,HIGH);
     const bool ledHeld=gpio_hold_en(LED)==ESP_OK;
     const bool clockHeld=gpio_hold_en(PDM_CLK)==ESP_OK;
@@ -238,10 +243,11 @@ void serviceSleepPreparation(){
   ignoreStaEvents=false;
   WiFi.setAutoReconnect(autoReconnect);
   stage="reconnecting";
-  pairedStaNeedsConfig=true;
+  pairedStaNeedsConfig=!bleMode;
   policyFailed=false;
   lastWifiRetry=millis();
-  if(startPairedStation()||wifiStopped)modemSleep=false;
+  if(bleMode){ignoreStaEvents=true;WiFi.setAutoReconnect(false);modemSleep=false;if(!startRuntimeBle())Serial.println("[POWER] BLE restart failed; will retry");}
+  else if(startPairedStation()||wifiStopped)modemSleep=false;
   if(pairedStaNeedsConfig)Serial.println("[POWER] Paired STA setup failed; will retry");
   finishSleepPreparation(suppressInput||readButtonMask());
 }

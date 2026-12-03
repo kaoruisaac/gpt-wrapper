@@ -8,7 +8,7 @@
 // reads snapshots and never touches mutable session Strings or controls.
 struct AudioSnapshot {
   uint32_t generation = 0, epoch = 0, edgeUs = 0, permissionAt = 0, ackAt = 0;
-  bool capture = false, gate = false, valid = false, quiesce = false;
+  bool capture = false, gate = false, valid = false, quiesce = false, ble = false;
   uint8_t material[44] = {}, device[6] = {}, ip[4] = {};
 };
 struct AudioMetrics {
@@ -49,7 +49,7 @@ bool audioSelfTest() {
 
 void publishAudio() {
   const bool valid = !fatal && !rebootAt && !runtimeInputInhibited && !sleepPreparing &&
-      authenticated && versionOK && record.state==PAIRED && !bleOn && WiFi.status()==WL_CONNECTED && audioCryptoPassed;
+      authenticated && versionOK && record.state==PAIRED && !bleOn && runtimeTransportReady() && audioCryptoPassed;
   const String session = dn + hn;
   AudioSnapshot next;
   portENTER_CRITICAL(&audioMux); next = audioShared; portEXIT_CRITICAL(&audioMux);
@@ -63,7 +63,7 @@ void publishAudio() {
   if (valid && !next.valid) {
       uint8_t context[22];
       if (hexDecode(device+dn+hn,context,22) &&
-          P8::derive(record.key,context,next.material)) {
+          ([&](){uint8_t key[32];bool ok=runtimeKey(key)&&P8::derive(key,context,next.material);memset(key,0,32);return ok;})()) {
         next.valid = true;
         memcpy(next.device,context,6);
         for (int i=0;i<4;++i) next.ip[i]=hostIP[i];
@@ -75,6 +75,7 @@ void publishAudio() {
   next.capture = next.valid && captureRequested;
   next.gate = next.capture && permitted;
   next.quiesce = sleepPreparing;
+  next.ble=record.transport==RuntimeTransport::Ble;
   next.permissionAt=lastG;next.ackAt=lastAck;
   if(next.epoch!=segmentSeq)audioEdgeUs=micros();
   next.epoch = segmentSeq;
@@ -225,8 +226,8 @@ void audioWorker(void *) {
       portENTER_CRITICAL(&audioMux); audioMetrics.exhausted=true; portEXIT_CRITICAL(&audioMux);
       vTaskDelay(1); continue;
     }
-    if (!socketReady) socketReady=audioUdp.begin(3336);
-    if (!socketReady) {
+    if (!current.ble && !socketReady) socketReady=audioUdp.begin(3336);
+    if (!current.ble && !socketReady) {
       portENTER_CRITICAL(&audioMux); ++audioMetrics.sendErrors; portEXIT_CRITICAL(&audioMux);
       vTaskDelay(pdMS_TO_TICKS(20)); continue;
     }
@@ -234,6 +235,12 @@ void audioWorker(void *) {
     if (!P8::encrypt(current.material,current.device,sequence++,current.epoch,pcm,packet)) {
       portENTER_CRITICAL(&audioMux); ++audioMetrics.cryptoErrors; portEXIT_CRITICAL(&audioMux);
       continue;
+    }
+    if(current.ble){
+      bool ok=bleQueueAudio(packet,sizeof(packet),generation,current.epoch);
+      portENTER_CRITICAL(&audioMux);
+      if(ok){++audioMetrics.sent;uint32_t elapsed=micros()-began;if(elapsed>audioMetrics.maxFrameUs)audioMetrics.maxFrameUs=elapsed;if(lastEpoch!=current.epoch){audioMetrics.firstFrameUs=micros()-current.edgeUs;lastEpoch=current.epoch;}}else ++audioMetrics.sendErrors;
+      portEXIT_CRITICAL(&audioMux);continue;
     }
     IPAddress target(current.ip[0],current.ip[1],current.ip[2],current.ip[3]);
     if (!audioUdp.beginPacket(target,3333) || audioUdp.write(packet,sizeof(packet))!=sizeof(packet)) {
@@ -272,4 +279,9 @@ void printAudioStatus() {
   Serial.printf("[AUDIO] task=%d pdm_open=%d pcm_stable=%d gate=%d init_errors=%lu sent=%lu send_errors=%lu read_errors=%lu discarded=%lu crypto_errors=%lu first_frame_us=%lu max_frame_work_us=%lu\n",
     audioTask!=nullptr,m.open,m.stable,readAudioSnapshot().gate,(unsigned long)m.initErrors,(unsigned long)m.sent,(unsigned long)m.sendErrors,(unsigned long)m.readErrors,
     (unsigned long)m.discarded,(unsigned long)m.cryptoErrors,(unsigned long)m.firstFrameUs,(unsigned long)m.maxFrameUs);
+}
+
+bool bleAudioAllowed(uint32_t generation,uint32_t epoch){
+  const AudioSnapshot s=readAudioSnapshot();
+  return s.ble&&s.gate&&s.valid&&(!generation||s.generation==generation)&&s.epoch==epoch&&captureStillAllowed(s);
 }

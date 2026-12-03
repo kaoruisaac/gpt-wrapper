@@ -1734,7 +1734,7 @@ dependencies = [
 
 [[package]]
 name = "gpt-wrapper"
-version = "0.0.11"
+version = "0.0.12"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1742,6 +1742,7 @@ dependencies = [
  "btleplug",
  "cpal",
  "ctr",
+ "futures-util",
  "hkdf",
  "hmac",
  "objc2",
@@ -1765,6 +1766,7 @@ dependencies = [
  "uuid",
  "webview2-com",
  "windows 0.62.2",
+ "windows-future",
  "x25519-dalek",
  "zeroize",
 ]

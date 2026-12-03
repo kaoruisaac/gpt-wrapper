@@ -10,14 +10,96 @@ mod native;
 #[cfg(target_os = "macos")]
 #[path = "ble_macos.rs"]
 mod native;
+pub(super) use native::{runtime_scan, RuntimeLink};
 pub use native::{scan, Apartment, Target};
+pub(super) static DISCOVERY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(super) static ENROLLING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(super) struct Inbox {
+    control: std::sync::mpsc::Receiver<(std::time::Instant, Vec<u8>)>,
+    audio:
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(std::time::Instant, Vec<u8>)>>>,
+    failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+#[derive(Clone)]
+pub(super) struct Notifications {
+    control: std::sync::mpsc::SyncSender<(std::time::Instant, Vec<u8>)>,
+    audio:
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(std::time::Instant, Vec<u8>)>>>,
+    failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl Inbox {
+    pub fn new() -> (Self, Notifications) {
+        let (ct, control) = std::sync::mpsc::sync_channel(128);
+        let audio = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (
+            Self {
+                control,
+                audio: audio.clone(),
+                failed: failed.clone(),
+            },
+            Notifications {
+                control: ct,
+                audio,
+                failed,
+            },
+        )
+    }
+    pub fn receive(&self) -> Result<Option<(u8, Vec<u8>)>, String> {
+        if self.failed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("ble_notification_overflow_or_disconnect".into());
+        }
+        if let Ok((at, p)) = self.control.try_recv() {
+            if at.elapsed() >= std::time::Duration::from_millis(1200) {
+                return Err("ble_control_notification_stale".into());
+            }
+            return Ok(Some((1, p)));
+        }
+        let mut audio = self.audio.lock().map_err(|_| "ble_audio_queue_lock")?;
+        while let Some((at, p)) = audio.pop_front() {
+            if at.elapsed() < std::time::Duration::from_millis(100) {
+                return Ok(Some((2, p)));
+            }
+        }
+        Ok(None)
+    }
+}
+impl Notifications {
+    pub fn push(&self, kind: u8, bytes: Vec<u8>) {
+        if bytes.len() > 512 {
+            self.fail();
+            return;
+        }
+        if kind == 1 {
+            if self
+                .control
+                .try_send((std::time::Instant::now(), bytes))
+                .is_err()
+            {
+                self.fail();
+            }
+        } else {
+            if let Ok(mut queue) = self.audio.lock() {
+                if queue.len() >= 128 {
+                    queue.pop_front();
+                }
+                queue.push_back((std::time::Instant::now(), bytes));
+            }
+        }
+    }
+    pub fn fail(&self) {
+        self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 type Cipher = ctr::Ctr128BE<aes::Aes256>;
 // Shared prototype PoP is an explicitly accepted personal-use tradeoff.
 const POP: &[u8] = b"24681357";
 
 pub struct Link {
-    transport: native::Transport,
+    transport: Option<native::Transport>,
     cipher: Option<Cipher>,
     id: u32,
     pub tx: Option<String>,
@@ -29,14 +111,18 @@ impl Link {
     }
 
     pub fn connect(target: &Target) -> Result<Self, String> {
-        let transport = native::Transport::connect(target)?;
+        let _discovery = DISCOVERY.lock().map_err(|_| "ble_discovery_lock")?;
+        ENROLLING.store(true, std::sync::atomic::Ordering::SeqCst);
+        let transport = native::Transport::connect(target)
+            .inspect_err(|_| ENROLLING.store(false, std::sync::atomic::Ordering::SeqCst))?;
         // Never retry a failed handshake on the same connection.
         let cipher = negotiate(
             |data| transport.exchange("prov-session", data),
             random::<32>(),
-        )?;
+        )
+        .inspect_err(|_| ENROLLING.store(false, std::sync::atomic::Ordering::SeqCst))?;
         Ok(Self {
-            transport,
+            transport: Some(transport),
             cipher: Some(cipher),
             id: 0,
             tx: None,
@@ -49,7 +135,11 @@ impl Link {
             .ok_or("security_closed")?
             .apply_keystream(&mut data);
         // Any error consumes the session. Never replay CTR ciphertext.
-        let response = self.transport.exchange(ep, &data);
+        let response = self
+            .transport
+            .as_ref()
+            .ok_or("ble_disconnected")?
+            .exchange(ep, &data);
         data.zeroize();
         match response {
             Ok(mut r) => {
@@ -99,6 +189,12 @@ impl Link {
             return Err("setup_rejected".into());
         }
         Ok(r)
+    }
+}
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.transport.take();
+        ENROLLING.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

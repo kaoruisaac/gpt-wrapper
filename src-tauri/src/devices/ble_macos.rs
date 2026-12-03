@@ -53,6 +53,13 @@ pub struct Target {
 }
 
 pub fn scan() -> Result<Vec<Target>, String> {
+    let _guard = super::DISCOVERY.lock().map_err(|_| "ble_discovery_lock")?;
+    scan_named(false)
+}
+pub fn runtime_scan() -> Result<Vec<Target>, String> {
+    scan_named(true)
+}
+fn scan_named(runtime_mode: bool) -> Result<Vec<Target>, String> {
     runtime()?.block_on(async {
         static ADAPTER: OnceCell<Adapter> = OnceCell::const_new();
         let adapter = ADAPTER
@@ -68,7 +75,7 @@ pub fn scan() -> Result<Vec<Target>, String> {
         if bounded("state", adapter.adapter_state()).await? != CentralState::PoweredOn {
             return Err("ble_unavailable_check_bluetooth_and_permissions".into());
         }
-        bounded("clear_scan", adapter.clear_peripherals()).await?;
+        // Keep CoreBluetooth peripheral identities used by live runtime links.
         bounded("scan_start", adapter.start_scan(ScanFilter::default())).await?;
         tokio::time::sleep(Duration::from_secs(5)).await;
         bounded("scan_stop", adapter.stop_scan()).await?;
@@ -79,7 +86,13 @@ pub fn scan() -> Result<Vec<Target>, String> {
                 .ok()
                 .flatten()
                 .and_then(|props| props.local_name)
-                .filter(|name| name.starts_with("PROV_GPT_"))
+                .filter(|name| {
+                    name.starts_with(if runtime_mode {
+                        "GPTW_BLE_"
+                    } else {
+                        "PROV_GPT_"
+                    })
+                })
             else {
                 continue;
             };
@@ -172,9 +185,152 @@ impl Drop for Transport {
     fn drop(&mut self) {
         if let Ok(runtime) = runtime() {
             let peripheral = self.target.peripheral.clone();
-            runtime.spawn(async move {
-                let _ = bounded("disconnect", peripheral.disconnect()).await;
+            let _ = runtime.block_on(bounded("disconnect", peripheral.disconnect()));
+        }
+    }
+}
+
+const RUNTIME_SERVICE: Uuid = Uuid::from_u128(0x9f7a1000_6d36_4b9a_a3e0_38a02a72b901);
+const RUNTIME_WRITE: Uuid = Uuid::from_u128(0x9f7a1001_6d36_4b9a_a3e0_38a02a72b901);
+const RUNTIME_CONTROL: Uuid = Uuid::from_u128(0x9f7a1002_6d36_4b9a_a3e0_38a02a72b901);
+const RUNTIME_AUDIO: Uuid = Uuid::from_u128(0x9f7a1003_6d36_4b9a_a3e0_38a02a72b901);
+pub struct RuntimeLink {
+    peripheral: Peripheral,
+    write: Option<btleplug::api::Characteristic>,
+    subscriptions: Vec<btleplug::api::Characteristic>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    inbox: super::Inbox,
+    status_at: std::cell::Cell<std::time::Instant>,
+}
+impl RuntimeLink {
+    pub fn connect(target: &Target, active: &dyn Fn() -> bool) -> Result<Self, String> {
+        use futures_util::StreamExt;
+        let (inbox, queue) = super::Inbox::new();
+        let mut link = Self {
+            peripheral: target.peripheral.clone(),
+            write: None,
+            subscriptions: Vec::new(),
+            task: None,
+            inbox,
+            status_at: std::cell::Cell::new(std::time::Instant::now() - Duration::from_secs(1)),
+        };
+        runtime()?.block_on(async {
+            runtime_bounded("runtime_connect", link.peripheral.connect(), active).await?;
+            runtime_bounded(
+                "runtime_discover",
+                link.peripheral.discover_services(),
+                active,
+            )
+            .await?;
+            let service = link
+                .peripheral
+                .services()
+                .into_iter()
+                .find(|s| s.uuid == RUNTIME_SERVICE)
+                .ok_or("ble_runtime_service_missing")?;
+            let mut stream =
+                runtime_bounded("notifications", link.peripheral.notifications(), active).await?;
+            link.task = Some(runtime()?.spawn(async move {
+                while let Some(n) = stream.next().await {
+                    if n.uuid == RUNTIME_CONTROL {
+                        queue.push(1, n.value);
+                    } else if n.uuid == RUNTIME_AUDIO {
+                        queue.push(2, n.value);
+                    }
+                }
+                queue.fail();
+            }));
+            for c in service.characteristics {
+                if c.uuid == RUNTIME_WRITE {
+                    link.write = Some(c);
+                } else if c.uuid == RUNTIME_CONTROL || c.uuid == RUNTIME_AUDIO {
+                    runtime_bounded("runtime_subscribe", link.peripheral.subscribe(&c), active)
+                        .await?;
+                    link.subscriptions.push(c);
+                }
+            }
+            if link.write.is_none() || link.subscriptions.len() != 2 {
+                return Err("ble_runtime_service_incomplete".into());
+            }
+            Ok::<(), String>(())
+        })?;
+        Ok(link)
+    }
+    pub fn payload(&self) -> Result<usize, String> {
+        // CoreBluetooth owns MTU/PHY negotiation; never force a hypothetical 247-byte MTU.
+        Ok(self.peripheral.mtu().saturating_sub(3) as usize)
+    }
+    pub fn receive(&self) -> Result<Option<(u8, Vec<u8>)>, String> {
+        if self.status_at.get().elapsed() >= Duration::from_millis(100) {
+            self.status_at.set(std::time::Instant::now());
+            if !runtime()?.block_on(bounded("runtime_connected", self.peripheral.is_connected()))? {
+                return Err("ble_runtime_disconnected".into());
+            }
+        }
+        self.inbox.receive()
+    }
+    pub fn writer(&self) -> Result<RuntimeWriter, String> {
+        Ok(RuntimeWriter {
+            peripheral: self.peripheral.clone(),
+            write: self.write.clone().ok_or("ble_write_missing")?,
+        })
+    }
+}
+impl Drop for RuntimeLink {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        if let Ok(rt) = runtime() {
+            let p = self.peripheral.clone();
+            let subscriptions = std::mem::take(&mut self.subscriptions);
+            rt.block_on(async move {
+                for c in subscriptions {
+                    let _ = bounded("unsubscribe", p.unsubscribe(&c)).await;
+                }
+                let _ = bounded("disconnect", p.disconnect()).await;
             });
+        }
+    }
+}
+
+pub struct RuntimeWriter {
+    peripheral: Peripheral,
+    write: btleplug::api::Characteristic,
+}
+impl RuntimeWriter {
+    pub fn payload(&self) -> Result<usize, String> {
+        Ok(self.peripheral.mtu().saturating_sub(3) as usize)
+    }
+    pub fn write(&self, p: &[u8]) -> Result<(), String> {
+        runtime()?.block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                self.peripheral
+                    .write(&self.write, p, WriteType::WithResponse),
+            )
+            .await
+            .map_err(|_| "ble_runtime_write_timeout".to_owned())?
+            .map_err(|_| "ble_runtime_write_failed".into())
+        })
+    }
+}
+
+async fn runtime_bounded<T>(
+    label: &str,
+    task: impl Future<Output = btleplug::Result<T>>,
+    active: &dyn Fn() -> bool,
+) -> Result<T, String> {
+    let began = std::time::Instant::now();
+    let mut task = Box::pin(task);
+    loop {
+        if !active() {
+            return Err("ble_runtime_cancelled".into());
+        }
+        match tokio::time::timeout(Duration::from_millis(100), task.as_mut()).await {
+            Ok(result) => return result.map_err(|_| format!("ble_{label}_failed")),
+            Err(_) if began.elapsed() >= IO_TIMEOUT => return Err(format!("ble_{label}_timeout")),
+            Err(_) => {}
         }
     }
 }

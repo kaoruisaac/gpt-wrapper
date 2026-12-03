@@ -5,11 +5,91 @@ Connect each normally open button between its pin and GND. PTT uses D0/GPIO1,
 Submit uses D1/GPIO2, and Switch Tabs uses **D3/GPIO4**. All use internal pullups.
 PDM CLK is GPIO42 and DATA is GPIO41, with 16kHz mono signed16 PCM and 320 samples
 per 20ms. LED GPIO21 is active low.
-Firmware **0.8.0** reports raw Submit/Switch GPIO evidence. Rust alone decides
+Firmware **0.9.0** adds Wi-Fi + BLE runtime transport and reports raw Submit/Switch GPIO evidence. Rust alone decides
 single/combo and short/long actions. Existing X1 PTT controls, Combo, Host permission
 lease, P8AU AES-256-GCM audio, and Security-1 provisioning remain in place.
-The pairing blob layout/schema is unchanged; a valid existing formal PAIRED
-record is retained during a normal compatible upload. No erase-all is used.
+A valid legacy schema-1 PAIRED blob is loaded as Wi-Fi without re-pairing. New
+transactions use schema 2; BLE records omit Wi-Fi credentials. No erase-all is
+used. See [transport protocol and migration details](TRANSPORT_PROTOCOL.md).
+
+## Dual transport (0.9.0)
+
+Add Device performs Security-1 + physical confirmation, then offers Bluetooth
+(BLE, preselected on capable firmware) or Wi-Fi. BLE needs no SSID/password,
+router, host Wi-Fi or IP address. The websites still need the internet. Older
+firmware keeps its existing Wi-Fi setup. Changing transport requires the same
+physical PTT+Submit five-second reset and Add Device; it never switches or falls
+back automatically. Devices shows transport, GATT status, Host authentication,
+Audio Ready and PTT separately. Only the selected authenticated pair can act.
+The virtual microphone and all existing button/gesture timing are shared.
+
+On this target Arduino 3.3.12 supplies NimBLE. Setup and runtime use that same
+stack sequentially with separate services. Runtime P6/X1 are domain-bound and
+signed; P8AU stays encrypted and is fragmented to actual ATT capacity. No custom
+Bluetooth audio driver or experimental sketch is needed. Windows uses WinRT;
+macOS uses CoreBluetooth via btleplug. macOS preserves the user-approved existing
+screen-lock behavior; sleep and user session switching still revoke work.
+
+BLE standby retains the link after five seconds so the first ready PTT is not
+discarded. Both modes retain the 30-minute explicit light sleep, GPIO wake,
+wake-press suppression, fresh authentication/all-released rearm and Ready LED.
+Wi-Fi's existing modem-sleep behavior is preserved. Radio stop failure aborts
+sleep. Hardware throughput, first-frame latency and power behavior still need the
+one final manual acceptance below; a successful build is not hardware acceptance.
+
+### Build and upload 0.9.0
+
+Use Arduino ESP32 **3.3.12**, with no extra BLE library installation:
+
+```powershell
+$arduino = 'C:\Program Files\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe'
+& $arduino compile --fqbn esp32:esp32:XIAO_ESP32S3:USBMode=hwcdc,CDCOnBoot=default --build-path .agent_temp/dual-wifi-ble/build 'ESP32 V2/firmware'
+& $arduino board list
+# After explicit upload approval, replace the verified port below:
+$port = 'COM_REPLACE_WITH_VERIFIED_PORT'
+& $arduino upload --port $port --fqbn esp32:esp32:XIAO_ESP32S3:USBMode=hwcdc,CDCOnBoot=default --input-dir .agent_temp/dual-wifi-ble/build 'ESP32 V2/firmware'
+```
+
+Do not erase flash. Confirm this is the XIAO ESP32S3 Sense before upload; retain
+USB CDC flags, pins and existing NVS. If needed, hold BOOT while plugging in USB,
+release it, then identify the resulting port again. Verify USB logs report firmware
+0.9.0 and `AUDIO_CRYPTO_SELFTEST PASS`. No board has been flashed for this change.
+On macOS the equivalent CLI is `arduino-cli` with the same FQBN and a verified
+`/dev/cu.usbmodem…` port. Existing firmware downgrade cannot read schema 2; back up
+configuration and plan physical reset/re-pair rather than Erase All Flash.
+
+### Final manual acceptance (both desktop platforms)
+
+1. Upgrade an already paired Wi-Fi V2 without erase/reset; confirm it stays paired.
+   Also test fresh Wi-Fi setup: scan, manual/hidden SSID, optional saved-password
+   consent, wrong password, retry, cancel and uncertain commit/reset recovery.
+2. Reset and add a BLE pair on Windows and on Apple Silicon separately. Confirm
+   BLE is preselected, there are no Wi-Fi fields/consents, runtime service is
+   discovered, Host authenticates and Audio Ready/PTT are shown separately. Disable
+   host Wi-Fi or use an offline network: BLE local buttons/connectivity must remain.
+3. With the existing virtual cable installed, test ChatGPT and Claude actual PTT
+   transcription, Submit, Switch, 100/400 ms arbitration, all current chords,
+   provider switching, background behavior, Close Tab and Hide to Tray. No gesture
+   policy moved into firmware. Only the selected device may act.
+4. Speak continuously; measure **50 complete authenticated P8AU frames/s** with
+   overhead margin, actual MTU, fragment drops, jitter, control latency and audible
+   continuity. Measure fresh ready PTT first stable audio: target <200 ms, max
+   <500 ms. Repeat quick press/release/double presses. No compressed/lower-rate
+   substitute or automatic Wi-Fi fallback is allowed if hardware fails this test.
+5. Disconnect/re-enable Bluetooth, quit/reopen the app, power-cycle the ESP32,
+   change Wi-Fi networks, sleep/resume the host, lock/unlock, select/disable/Forget
+   devices and repeat physical reset/mode change. No old press/dictation or Submit
+   may resume. Windows lock revokes; macOS screen lock retains existing behavior,
+   but macOS sleep/user-session switch revokes. Candidate/unauthorized devices
+   cannot send control or audible PCM.
+6. In both modes check five-second standby and 30-minute idle light sleep, each
+   of the three wake pins, suppressed wake press/chords, reconnect, stable release,
+   600 ms Ready LED and a new working press. Observe PDM stop/clock-low behavior
+   and first-frame quality. Use battery power with USB unplugged for power tests.
+
+The sections below preserve the detailed 0.8.0 power/raw-control documentation and
+historical acceptance records. The 0.9.0 protocol/build/migration notes above take
+precedence where the old sections describe a Wi-Fi-only runtime.
 
 A separate core-0 worker opens I2S/PDM on an eligible PTT DOWN or COMBO_RESUME
 while the Host prepares dictation. It waits for a notification between segments
@@ -170,8 +250,8 @@ sleep. With a compatible Host, release all three keys to finish rearming.
 
 Pairing NVS, keys and schema remain unchanged. No automatic upload, erase or reset
 is performed. ESP32 V1 and Android are unchanged. Shared actions/shortcuts remain
-platform-common Rust; macOS ESP32 backend is still unavailable, and macOS compilation
-and native shortcut/hardware checks were not run in this Windows checkout. This
+platform-common Rust; macOS now uses the shared ESP32 backend; native shortcut/hardware acceptance
+for the dual transport remains manual. This
 follow-up changes no SDK/dependencies; these protocol/build notes and the root README
 are the relevant developer documentation updates.
 

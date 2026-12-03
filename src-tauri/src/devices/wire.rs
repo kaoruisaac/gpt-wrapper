@@ -29,7 +29,10 @@ pub fn sign(key: &[u8], base: &str) -> String {
     format!("{base}|{}", hex(&mac.finalize().into_bytes()))
 }
 pub fn verified<'a>(key: &[u8], packet: &'a str) -> Option<Vec<&'a str>> {
-    if packet.len() > 512 || !packet.bytes().all(|b| b.is_ascii_graphic()) {
+    verified_bounded(key, packet, 512)
+}
+pub fn verified_bounded<'a>(key: &[u8], packet: &'a str, limit: usize) -> Option<Vec<&'a str>> {
+    if packet.len() > limit || !packet.bytes().all(|b| b.is_ascii_graphic()) {
         return None;
     }
     let (base, tag) = packet.rsplit_once('|')?;

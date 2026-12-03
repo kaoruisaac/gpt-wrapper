@@ -2,18 +2,19 @@ import { createSignal, onCleanup, onMount, For, Show } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import "./DevicesSettings.css";
 
-type Stage = "search" | "securing" | "identify" | "wifi" | "connecting" | "discovering" | "authenticating" | "preparing" | "committing" | "waiting_wifi_only" | "done" | "canceling" | "canceled" | "error" | "requires_reset";
+type Stage = "search" | "securing" | "identify" | "transport" | "waiting_runtime" | "wifi" | "connecting" | "discovering" | "authenticating" | "preparing" | "committing" | "waiting_wifi_only" | "done" | "canceling" | "canceled" | "error" | "requires_reset";
 type Target = { id: string; name: string };
 type Network = { ssidHex: string; name: string; channel: number; auth: number; supported: boolean };
-type Device = { id: string; name: string; ssid: string; pair: string; selected: boolean; link: string; hostAuth: boolean; error?: string };
+type Device = { transport: "wifi" | "ble"; gatt?: string; id: string; name: string; ssid: string; pair: string; selected: boolean; link: string; hostAuth: boolean; error?: string };
 type DeviceError = { code: string; stage: string; reason: string; retryAction: string; needsPhysicalReset: boolean };
-type Wizard = { id: string; revision: number; targetId?: string; stage: Stage; targets: Target[]; networks: Network[]; error?: DeviceError; needsPhysicalReset: boolean };
+type Wizard = { bleRuntime: boolean; transport: "wifi" | "ble"; id: string; revision: number; targetId?: string; stage: Stage; targets: Target[]; networks: Network[]; error?: DeviceError; needsPhysicalReset: boolean };
 type Snapshot = { revision: number; receiver: string; audio: string; selectedId?: string; devices: Device[]; wizard?: Wizard; error?: string };
 type Confirm = { title: string; description: string; confirmLabel: string; danger?: boolean; action: () => void };
 
-const stepNames = ["BLE 搜尋", "實體確認", "Wi-Fi 設定", "Host 驗證", "配對完成"];
+const stepNames = ["BLE 搜尋", "實體確認", "連線方式", "Host 驗證", "配對完成"];
 const stages: Record<Stage, string> = {
   search: "搜尋附近可配對的 ESP32", securing: "建立安全 BLE 連線", identify: "確認正確的 ESP32 裝置",
+  transport: "選擇裝置連線方式", waiting_runtime: "重新連接 BLE 並驗證正式 runtime",
   wifi: "設定 ESP32 的 2.4 GHz Wi-Fi", connecting: "連接 Wi-Fi", discovering: "尋找電腦",
   authenticating: "驗證電腦", preparing: "儲存配對資料", committing: "確認雙端 COMMIT",
   waiting_wifi_only: "確認 BLE 已關閉", done: "ESP32 配對完成", canceling: "安全取消配對中",
@@ -31,13 +32,13 @@ function errorText(reason?: string | DeviceError) {
 function wizardStep(stage: Stage): number {
   if (stage === "search" || stage === "securing") return 0;
   if (stage === "identify") return 1;
-  if (stage === "wifi") return 2;
+  if (stage === "wifi" || stage === "transport") return 2;
   if (stage === "done") return 4;
   return 3;
 }
 function progressState(stage: Stage, index: number, error?: DeviceError): "done" | "running" | "failed" | "pending" {
   const mapping: Partial<Record<Stage, number>> = {
-    connecting: 0, discovering: 1, authenticating: 2, preparing: 3, committing: 3, waiting_wifi_only: 3, done: 4,
+    connecting: 0, discovering: 1, authenticating: 2, preparing: 3, committing: 3, waiting_wifi_only: 3, waiting_runtime: 3, done: 4,
   };
   const current = mapping[stage];
   if (current !== undefined) return current > index ? "done" : current === index ? "running" : "pending";
@@ -57,6 +58,7 @@ export default function DevicesSettings() {
   const [opening, setOpening] = createSignal(false);
   const [message, setMessage] = createSignal("");
   const [chosenTarget, setChosenTarget] = createSignal("");
+  const [transport, setTransport] = createSignal<"ble" | "wifi">("ble");
   const [network, setNetwork] = createSignal("");
   const [ssid, setSsid] = createSignal("");
   const [password, setPassword] = createSignal("");
@@ -101,6 +103,7 @@ export default function DevicesSettings() {
         action: { op, args, wizardId: wizard()?.id ?? null, expectedRevision: snapshot()!.revision },
       });
       if (mounted) setSnapshot(next);
+      if (op === "choose" || op === "add") setTransport("ble");
       if (["cancel", "retry", "add", "later", "reset_done"].includes(op)) {
         setPassword(""); setConsent(false); setReadConsent(false); setNetwork(""); setSsid(""); setChosenTarget("");
       }
@@ -152,7 +155,7 @@ export default function DevicesSettings() {
     wizard()?.error?.code === "E07" ? "重新確認" :
     wizard()?.error?.code === "E08" ? "重新填寫 Wi-Fi" : "建立新連線重試";
   const requestConfirm = (data: Confirm) => setConfirm(() => data);
-  const deviceResetHint = "不能從 Settings 直接覆寫已配對裝置的 Wi-Fi。請在 ESP32 上同時按住 PTT 與 Submit 5 秒，清除裝置端 Wi-Fi 與 Host 設定，進入 BLE 配網後再使用 Add Device。";
+  const deviceResetHint = "不能從 Settings 直接覆寫已配對裝置的連線方式。請在 ESP32 上同時按住 PTT 與 Submit 5 秒，清除裝置端 Wi-Fi 與 Host 設定，進入 BLE 安全設定後再使用 Add Device。";
 
   const unsupportedPanel = <div class="devices-page" data-devices-unsupported="">
     <header class="devices-header">
@@ -188,7 +191,7 @@ export default function DevicesSettings() {
       <div class="devices-card devices-empty">
         <div class="devices-empty-icon">⌁</div>
         <h3>尚未配對 ESP32</h3>
-        <p class="devices-sub">新增裝置後，使用安全 BLE 完成 Wi-Fi 配網與 Host 驗證。</p>
+        <p class="devices-sub">新增裝置後，選擇 Bluetooth (BLE) 或 Wi-Fi，完成 Host 驗證。</p>
         <button class="devices-btn primary" disabled={busy() || !snapshot()} onClick={addDevice}>＋ Add Device</button>
       </div>
     </Show>}>
@@ -210,8 +213,8 @@ export default function DevicesSettings() {
               })}>設為啟用</button></Show>
               <Show when={device.selected}><button class="devices-btn sm" disabled={busy()} onClick={() => void act("disable")}>停用</button></Show>
               <button class="devices-btn sm" disabled={busy()} onClick={() => requestConfirm({
-                title: "更換 Wi-Fi", description: deviceResetHint, confirmLabel: "知道了", action: () => {},
-              })}>更換 Wi-Fi</button>
+                title: "更換連線方式", description: deviceResetHint, confirmLabel: "知道了", action: () => {},
+              })}>更換連線方式</button>
               <button class="devices-btn sm" disabled={busy()} onClick={() => {
                 const name = window.prompt("裝置名稱", device.name)?.trim();
                 if (name && name !== device.name) void act("rename", { id: device.id, name });
@@ -224,7 +227,9 @@ export default function DevicesSettings() {
             </div>
           </div>
           <div class="devices-details">
-            <span>Wi-Fi <b>{device.ssid || "未設定"}</b></span>
+            <span>Transport <b>{device.transport === "ble" ? "Bluetooth (BLE)" : "Wi-Fi"}</b></span>
+            <Show when={device.transport !== "ble"}><span>SSID <b>{device.ssid || "未設定"}</b></span></Show>
+            <Show when={device.transport === "ble" && device.gatt}><span>BLE <b>{device.gatt}</b></span></Show>
             <span>連線 <span class="devices-badge" classList={{ ok: connected(), off: !connected() }}>● {connected() ? "已驗證" : "離線／待驗證"}</span></span>
             <span>音訊 <span class="devices-badge" classList={{ ok: connected() && isAudioReady(), warn: connected() && !isAudioReady(), off: !connected() }}>● {!connected() ? "Unavailable" : isAudioReady() ? "Audio Ready" : "Audio Error"}</span></span>
             <span>PTT <b>{usable() ? "可使用" : "已停用"}</b></span>
@@ -234,7 +239,7 @@ export default function DevicesSettings() {
         </article>;
       }}</For>
     </Show>
-    <p class="devices-section-foot">更換 Wi-Fi 需要在 ESP32 上同時長按 PTT＋Submit 5 秒，重新啟動 BLE 配網。</p>
+    <p class="devices-section-foot">更換連線方式 需要在 ESP32 上同時長按 PTT＋Submit 5 秒，重新啟動 BLE 安全設定，再選擇連線方式。</p>
 
     <div class="devices-section-title"><h2>Audio Bridge</h2><small>VB-CABLE · 由使用者自行安裝</small></div>
     <section class="devices-card devices-bridge">
@@ -278,7 +283,15 @@ export default function DevicesSettings() {
               <p class="devices-sub">確認選定 ESP32 的 LED 正在閃爍。先放開兩鍵，再於 30 秒內在實體裝置短按並放開 PTT。</p>
               <div class="devices-holdbox"><div class="devices-hold-symbol">◎</div><h3>等待實體確認</h3><p class="devices-sub">這次 PTT 不會開始 ChatGPT / Claude 聽寫或收音；確認結果會自動更新。</p><button class="devices-btn" disabled={busy()} onClick={() => void act("identify")}>重新讓 LED 閃爍</button></div>
             </Show>
+            <Show when={wizard()?.stage === "transport"}>
+              <p class="devices-sub">已完成安全連線與實體確認。每台裝置只使用一種連線方式；變更需實體重置後重新配對。</p>
+              <div class="devices-options">
+                <label class="devices-option" classList={{ chosen: transport() === "ble" }}><input type="radio" name="runtime-transport" checked={transport() === "ble"} onChange={() => setTransport("ble")} /><div><strong>Bluetooth (BLE)</strong><div class="devices-option-sub">不需 Wi-Fi、路由器或網際網路即可連接本機。ChatGPT / Claude 仍需要網際網路。</div></div></label>
+                <label class="devices-option" classList={{ chosen: transport() === "wifi" }}><input type="radio" name="runtime-transport" checked={transport() === "wifi"} onChange={() => setTransport("wifi")} /><div><strong>Wi-Fi</strong><div class="devices-option-sub">沿用 2.4 GHz Wi-Fi 配對與音訊傳輸。</div></div></label>
+              </div>
+            </Show>
             <Show when={wizard()?.stage === "wifi"}>
+              <Show when={!wizard()?.bleRuntime}><p class="devices-sub">此韌體僅支援 Wi-Fi；使用 BLE runtime 需要升級韌體。</p></Show>
               <p class="devices-sub">電腦可連接 5 GHz 或乙太網路。請為 ESP32 選擇能與這台電腦互通的 2.4 GHz 網路。</p>
               <div class="devices-inline-actions devices-wifi-tools">
                 <button class="devices-btn" disabled={busy()} onClick={() => void act("scan_wifi")}>↻ 掃描 2.4 GHz 網路</button>
@@ -291,9 +304,9 @@ export default function DevicesSettings() {
               <button class="devices-btn" disabled={busy() || !readConsent() || !(network() || ssid())} onClick={() => void hostWifi(true)}>嘗試讀取已存密碼</button>
               <label class="devices-check"><input type="checkbox" checked={consent()} onChange={e => setConsent(e.currentTarget.checked)} />同意將本次 Wi-Fi 設定透過加密 BLE 傳送給選定裝置</label>
             </Show>
-            <Show when={["connecting", "discovering", "authenticating", "preparing", "committing", "waiting_wifi_only", "error", "requires_reset", "canceling"].includes(wizard()?.stage ?? "")}>
-              <p class="devices-sub">Wi-Fi、Host 身分驗證與金鑰提交由實際裝置回報；雙端確認前不會宣告配對成功。</p>
-              <div class="devices-progress"><For each={["Wi-Fi Connecting", "Host Discovery", "Authentication", "COMMIT"]}>{(label, index) => {
+            <Show when={["connecting", "discovering", "authenticating", "preparing", "committing", "waiting_wifi_only", "waiting_runtime", "error", "requires_reset", "canceling"].includes(wizard()?.stage ?? "")}>
+              <p class="devices-sub">連線方式、Host 身分驗證與金鑰提交由實際裝置回報；雙端確認前不會宣告配對成功。</p>
+              <div class="devices-progress"><For each={[wizard()?.transport === "ble" ? "BLE Runtime" : "Wi-Fi Connecting", "Host Discovery", "Authentication", "COMMIT"]}>{(label, index) => {
                 const state = () => progressState(wizard()!.stage, index(), wizard()?.error);
                 return <div class="devices-progress-item" classList={{ done: state() === "done", running: state() === "running", failed: state() === "failed" }}><span class="devices-progress-number">{state() === "done" ? "✓" : state() === "failed" ? "!" : index() + 1}</span><b>{label}</b><span class="devices-progress-state">{state() === "done" ? "完成" : state() === "running" ? "進行中" : state() === "failed" ? "錯誤" : "等待中"}</span></div>;
               }}</For></div>
@@ -301,15 +314,16 @@ export default function DevicesSettings() {
               <Show when={wizard()?.needsPhysicalReset}><div class="devices-callout warning">請同按 ESP32 的 PTT 與 Submit 5 秒完成重置；未完成配對不會授權音訊或控制。</div><button class="devices-btn primary" disabled={busy()} onClick={() => void act("reset_done", { confirmed: true })}>已完成實體重置，重新新增</button></Show>
             </Show>
             <Show when={wizard()?.stage === "done"}>
-              <div class="devices-success"><div class="devices-success-symbol">✓</div><h3>ESP32 配對完成</h3><p class="devices-sub">雙端 COMMIT 和 BLE 關閉已確認，現在可選擇是否啟用。</p></div>
+              <div class="devices-success"><div class="devices-success-symbol">✓</div><h3>ESP32 配對完成</h3><p class="devices-sub">雙端 COMMIT、正式連線與 Host 證據已確認，現在可選擇是否啟用。</p></div>
               <div class="devices-callout" classList={{ warning: !isAudioReady() }}>{isAudioReady() ? "Audio Ready。選定啟用並驗證 Host 後即可使用 ESP32 PTT。" : "已配對，但 VB-CABLE 尚未就緒；可以稍後啟用，修復音訊前不會收音。"}</div>
             </Show>
           </div>
           <footer class="devices-modal-footer">
-            <div><Show when={wizard()?.stage === "identify" || wizard()?.stage === "wifi"}><button class="devices-btn" disabled={busy()} onClick={() => void act("back")}>返回</button></Show></div>
+            <div><Show when={wizard()?.stage === "identify" || wizard()?.stage === "transport" || wizard()?.stage === "wifi"}><button class="devices-btn" disabled={busy()} onClick={() => void act("back")}>返回</button></Show></div>
             <div class="devices-inline-actions">
               <Show when={wizard()?.stage !== "done"}><button class="devices-btn" disabled={busy() || wizard()?.stage === "canceling"} onClick={() => void dismissWizard()}>取消</button></Show>
               <Show when={wizard()?.stage === "search"}><button class="devices-btn primary" disabled={busy() || !wizard()?.targets.some(t => t.id === chosenTarget())} onClick={() => void act("choose", { id: chosenTarget() })}>下一步 →</button></Show>
+              <Show when={wizard()?.stage === "transport"}><button class="devices-btn primary" disabled={busy()} onClick={() => void act(transport() === "ble" ? "configure_ble" : "transport_wifi")}>{transport() === "ble" ? "連線並配對" : "設定 Wi-Fi"} →</button></Show>
               <Show when={wizard()?.stage === "wifi"}><button class="devices-btn primary" disabled={busy() || !wifiValid()} onClick={configure}>連線並配對 →</button></Show>
               <Show when={wizard()?.stage === "done"}>
                 <button class="devices-btn" disabled={busy()} onClick={() => void act("later")}>稍後啟用</button>
