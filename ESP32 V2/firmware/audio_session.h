@@ -1,26 +1,33 @@
 #pragma once
-#include <ESP_I2S.h>
+#include <driver/gpio.h>
+#include <driver/i2s_pdm.h>
 #include "audio_crypto.h"
 #include "audio_vectors.h"
 
-// Only loop publishes. Worker never reads mutable Strings/control objects.
+// Writers use the control lock while provisioning is active. The worker only
+// reads snapshots and never touches mutable session Strings or controls.
 struct AudioSnapshot {
   uint32_t generation = 0, epoch = 0, edgeUs = 0, permissionAt = 0, ackAt = 0;
-  bool gate = false, valid = false;
+  bool capture = false, gate = false, valid = false, quiesce = false;
   uint8_t material[44] = {}, device[6] = {}, ip[4] = {};
 };
 struct AudioMetrics {
   uint32_t sent=0, sendErrors=0, readErrors=0, discarded=0, cryptoErrors=0;
   uint32_t firstFrameUs=0, maxFrameUs=0;
-  bool exhausted=false, ready=false;
+  bool exhausted=false, open=false, stable=false, quiet=false;
   uint32_t initErrors=0;
 };
 portMUX_TYPE audioMux = portMUX_INITIALIZER_UNLOCKED;
 AudioSnapshot audioShared;
 AudioMetrics audioMetrics;
-bool audioStarted = false, audioCryptoPassed = false;
-uint32_t audioEpoch = 0, audioEdgeUs = 0;
+TaskHandle_t audioTask = nullptr;
+bool audioCryptoPassed = false;
+uint32_t audioEdgeUs = 0;
 String audioSession;
+constexpr gpio_num_t PDM_CLK=GPIO_NUM_42, PDM_DATA=GPIO_NUM_41;
+constexpr uint32_t AUDIO_READ_TIMEOUT_MS=40;
+constexpr unsigned PDM_SETTLE_FRAMES=2;
+constexpr unsigned PDM_DMA_BUFFERS=4;
 
 bool hexDecode(const String &s, uint8_t *out, size_t len) {
   if (s.length() != len*2) return false;
@@ -41,7 +48,8 @@ bool audioSelfTest() {
 }
 
 void publishAudio() {
-  const bool valid = authenticated && versionOK && record.state==PAIRED && !bleOn && WiFi.status()==WL_CONNECTED && audioCryptoPassed;
+  const bool valid = !fatal && !rebootAt && !runtimeInputInhibited && !sleepPreparing &&
+      authenticated && versionOK && record.state==PAIRED && !bleOn && WiFi.status()==WL_CONNECTED && audioCryptoPassed;
   const String session = dn + hn;
   AudioSnapshot next;
   portENTER_CRITICAL(&audioMux); next = audioShared; portEXIT_CRITICAL(&audioMux);
@@ -61,45 +69,155 @@ void publishAudio() {
         for (int i=0;i<4;++i) next.ip[i]=hostIP[i];
       } else Serial.println("AUDIO_DEGRADED HKDF error; muted");
   }
-  next.gate = next.valid && valid && permitted && dictationReady && runtimeArmed && ptt && !submit && !comboAt && controlMode=="TALK" && millis()-lastG<1200 && millis()-lastAck<2000;
+  const bool eligible = valid && dictationReady && runtimeArmed && ptt && !submit &&
+      rawPtt && !rawSubmit && !comboAt && controlMode=="TALK" && audioLeaseCurrent(millis());
+  if (!eligible) captureRequested=false;
+  next.capture = next.valid && captureRequested;
+  next.gate = next.capture && permitted;
+  next.quiesce = sleepPreparing;
   next.permissionAt=lastG;next.ackAt=lastAck;
   if(next.epoch!=segmentSeq)audioEdgeUs=micros();
   next.epoch = segmentSeq;
   next.edgeUs = audioEdgeUs;
-  portENTER_CRITICAL(&audioMux); audioShared = next; portEXIT_CRITICAL(&audioMux);
+  portENTER_CRITICAL(&audioMux);
+  const bool changed = next.capture!=audioShared.capture || next.gate!=audioShared.gate ||
+      next.generation!=audioShared.generation || next.epoch!=audioShared.epoch || next.quiesce!=audioShared.quiesce;
+  audioShared = next;
+  portEXIT_CRITICAL(&audioMux);
+  if (changed && audioTask) xTaskNotifyGive(audioTask);
+}
+
+bool idlePdmClock() {
+  // Return CLK from the I2S matrix to a low GPIO output.
+  return gpio_reset_pin(PDM_CLK)==ESP_OK && gpio_set_level(PDM_CLK,0)==ESP_OK &&
+      gpio_set_pull_mode(PDM_CLK,GPIO_FLOATING)==ESP_OK && gpio_set_direction(PDM_CLK,GPIO_MODE_OUTPUT)==ESP_OK;
+}
+
+esp_err_t startPdm(i2s_chan_handle_t &channel) {
+  // Direct driver ownership allows deleting a partially initialized channel.
+  i2s_chan_config_t channelConfig=I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO,I2S_ROLE_MASTER);
+  channelConfig.dma_desc_num=PDM_DMA_BUFFERS;
+  channelConfig.dma_frame_num=320;
+  esp_err_t result=i2s_new_channel(&channelConfig,nullptr,&channel);
+  if (result!=ESP_OK) return result;
+  i2s_pdm_rx_config_t config={};
+  config.clk_cfg=I2S_PDM_RX_CLK_DEFAULT_CONFIG(16000);
+  config.slot_cfg=I2S_PDM_RX_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,I2S_SLOT_MODE_MONO);
+  config.gpio_cfg.clk=PDM_CLK;
+  config.gpio_cfg.din=PDM_DATA;
+  result=i2s_channel_init_pdm_rx_mode(channel,&config);
+  return result==ESP_OK ? i2s_channel_enable(channel) : result;
+}
+
+bool stopPdm(i2s_chan_handle_t &channel, bool &enabled) {
+  if (enabled) {
+    if (i2s_channel_disable(channel)!=ESP_OK) return false;
+    enabled=false;
+  }
+  if (channel) {
+    if (i2s_del_channel(channel)!=ESP_OK) return false;
+    channel=nullptr;
+  }
+  return idlePdmClock();
+}
+
+AudioSnapshot readAudioSnapshot() {
+  portENTER_CRITICAL(&audioMux);
+  const AudioSnapshot snapshot=audioShared;
+  portEXIT_CRITICAL(&audioMux);
+  return snapshot;
+}
+
+bool captureStillAllowed(const AudioSnapshot &snapshot) {
+  const uint32_t now=millis();
+  return snapshot.capture && now-snapshot.permissionAt<1200 && now-snapshot.ackAt<2000 &&
+      digitalRead(PTT)==LOW && digitalRead(SUBMIT)!=LOW;
 }
 
 void audioWorker(void *) {
-  I2SClass microphone;
   WiFiUDP audioUdp; // Sole owner: never shared with loop's control socket.
-  microphone.setPinsPdmRx(42,41);
-  microphone.setTimeout(40);
-  if (!microphone.begin(I2S_MODE_PDM_RX,16000,I2S_DATA_BIT_WIDTH_16BIT,I2S_SLOT_MODE_MONO)) {
-    portENTER_CRITICAL(&audioMux); ++audioMetrics.initErrors; portEXIT_CRITICAL(&audioMux);
-    Serial.println("AUDIO_DEGRADED PDM init failed; controls continue");
-    vTaskDelete(nullptr); return;
-  }
-  portENTER_CRITICAL(&audioMux); audioMetrics.ready=true; portEXIT_CRITICAL(&audioMux);
-  Serial.println("AUDIO_READY PDM GPIO42/41 16k mono s16; idle samples discarded");
+  i2s_chan_handle_t channel=nullptr;
   uint8_t pcm[640], packet[P8::PACKET];
-  uint32_t generation = 0, lastEpoch = 0;
-  uint64_t sequence = 0;
-  bool socketReady = false;
+  uint32_t generation=0, attemptedEpoch=0, lastEpoch=0;
+  uint64_t sequence=0;
+  bool socketReady=false, enabled=false, quiet, gateWasOpen=false;
+  unsigned settleFrames=0;
+  portENTER_CRITICAL(&audioMux); quiet=audioMetrics.quiet; portEXIT_CRITICAL(&audioMux);
   for (;;) {
-    AudioSnapshot before, current;
-    portENTER_CRITICAL(&audioMux); before=audioShared; portEXIT_CRITICAL(&audioMux);
-    uint32_t began=micros();
-    size_t got = microphone.readBytes((char *)pcm,sizeof(pcm));
-    portENTER_CRITICAL(&audioMux); current=audioShared; portEXIT_CRITICAL(&audioMux);
-    if (got != sizeof(pcm) || micros()-began > 60000) {
+    // A change during processing leaves a notification pending for the idle wait.
+    ulTaskNotifyTake(pdTRUE,0);
+    const AudioSnapshot before=readAudioSnapshot();
+    const bool requested=captureStillAllowed(before);
+    const bool newGeneration=before.generation!=generation;
+    const bool newSegment=newGeneration || before.epoch!=attemptedEpoch;
+    if (!requested || newSegment || !enabled) {
+      if (!quiet) {
+        if (socketReady) audioUdp.stop();
+        socketReady=false;
+        quiet=stopPdm(channel,enabled);
+        portENTER_CRITICAL(&audioMux);
+        audioMetrics.open=enabled;
+        audioMetrics.stable=false;
+        audioMetrics.quiet=quiet;
+        portEXIT_CRITICAL(&audioMux);
+        if (!quiet) Serial.println("AUDIO_DEGRADED PDM shutdown failed");
+      }
+      if (newGeneration) {
+        generation=before.generation;
+        sequence=0;
+        attemptedEpoch=lastEpoch=0;
+      }
+      if (!quiet || !requested || before.epoch==attemptedEpoch) {
+        if (!requested && before.capture) attemptedEpoch=before.epoch;
+        ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+        continue;
+      }
+
+      portENTER_CRITICAL(&audioMux);
+      const bool currentRequest=audioShared.capture && audioShared.generation==generation &&
+          audioShared.epoch==before.epoch;
+      if (currentRequest) audioMetrics.quiet=false;
+      portEXIT_CRITICAL(&audioMux);
+      if (!currentRequest) continue;
+
+      quiet=false;
+      attemptedEpoch=before.epoch;
+      const esp_err_t result=startPdm(channel);
+      enabled=result==ESP_OK;
+      if (!enabled) {
+        portENTER_CRITICAL(&audioMux); ++audioMetrics.initErrors; portEXIT_CRITICAL(&audioMux);
+        Serial.printf("AUDIO_DEGRADED PDM init failed: %s\n",esp_err_to_name(result));
+        continue;
+      }
+      portENTER_CRITICAL(&audioMux); audioMetrics.open=true; portEXIT_CRITICAL(&audioMux);
+      settleFrames=PDM_SETTLE_FRAMES;
+      gateWasOpen=false;
+      continue;
+    }
+
+    // Discard queued DMA and the first completed frame at the grant boundary.
+    const bool firstAuthorized=before.gate && !gateWasOpen;
+    gateWasOpen=before.gate;
+    size_t got=0;
+    if (firstAuthorized) {
+      for (unsigned i=0;i<PDM_DMA_BUFFERS;++i) {
+        if (i2s_channel_read(channel,pcm,sizeof(pcm),&got,0)!=ESP_OK) break;
+      }
+    }
+    const uint32_t began=micros();
+    const esp_err_t readResult=i2s_channel_read(channel,pcm,sizeof(pcm),&got,AUDIO_READ_TIMEOUT_MS);
+    if (readResult!=ESP_OK || got!=sizeof(pcm) || micros()-began>60000) {
+      gateWasOpen=false;
       portENTER_CRITICAL(&audioMux); ++audioMetrics.readErrors; portEXIT_CRITICAL(&audioMux);
       vTaskDelay(1); continue;
     }
-    if (current.generation != generation) {
-      generation=current.generation; sequence=0; lastEpoch=0;
-      audioUdp.stop(); socketReady=false;
+    const AudioSnapshot current=readAudioSnapshot();
+    const bool settling=settleFrames!=0;
+    if (settling && --settleFrames==0) {
+      portENTER_CRITICAL(&audioMux); audioMetrics.stable=true; portEXIT_CRITICAL(&audioMux);
     }
-    if (!before.gate || !current.gate || before.generation!=current.generation || before.epoch!=current.epoch) {
+    if (settling || firstAuthorized || !before.gate || !current.gate ||
+        before.generation!=current.generation || before.epoch!=current.epoch) {
       portENTER_CRITICAL(&audioMux); ++audioMetrics.discarded; portEXIT_CRITICAL(&audioMux);
       continue;
     }
@@ -117,12 +235,15 @@ void audioWorker(void *) {
       portENTER_CRITICAL(&audioMux); ++audioMetrics.cryptoErrors; portEXIT_CRITICAL(&audioMux);
       continue;
     }
-    AudioSnapshot check;
-    portENTER_CRITICAL(&audioMux); check=audioShared; portEXIT_CRITICAL(&audioMux);
-    if (!check.gate || check.generation!=generation || check.epoch!=current.epoch || micros()-began>60000 ||
-        millis()-check.permissionAt>=1200 || millis()-check.ackAt>=2000 || digitalRead(PTT)!=LOW || digitalRead(SUBMIT)==LOW) continue;
     IPAddress target(current.ip[0],current.ip[1],current.ip[2],current.ip[3]);
-    bool ok=audioUdp.beginPacket(target,3333) && audioUdp.write(packet,sizeof(packet))==sizeof(packet) && audioUdp.endPacket();
+    if (!audioUdp.beginPacket(target,3333) || audioUdp.write(packet,sizeof(packet))!=sizeof(packet)) {
+      portENTER_CRITICAL(&audioMux); ++audioMetrics.sendErrors; portEXIT_CRITICAL(&audioMux);
+      continue;
+    }
+    const AudioSnapshot check=readAudioSnapshot();
+    if (!check.gate || check.generation!=generation || check.epoch!=current.epoch ||
+        micros()-began>60000 || !captureStillAllowed(check)) continue;
+    const bool ok=audioUdp.endPacket();
     portENTER_CRITICAL(&audioMux);
     if (ok) {
       ++audioMetrics.sent;
@@ -136,17 +257,19 @@ void audioWorker(void *) {
 }
 
 void startAudio() {
+  audioMetrics.quiet=idlePdmClock();
+  if (!audioMetrics.quiet) Serial.println("AUDIO_DEGRADED idle PDM clock configuration failed");
   audioCryptoPassed=audioSelfTest();
   Serial.println(audioCryptoPassed ? "AUDIO_CRYPTO_SELFTEST PASS" : "AUDIO_DEGRADED crypto selftest FAIL (muted)");
   if (!audioCryptoPassed) return;
-  audioStarted=xTaskCreatePinnedToCore(audioWorker,"p8-audio",8192,nullptr,1,nullptr,0)==pdPASS;
-  if (!audioStarted) Serial.println("AUDIO_DEGRADED task allocation failed; controls continue");
+  if (xTaskCreatePinnedToCore(audioWorker,"p8-audio",8192,nullptr,1,&audioTask,0)!=pdPASS)
+    Serial.println("AUDIO_DEGRADED task allocation failed; controls continue");
 }
 
 void printAudioStatus() {
   AudioMetrics m;
   portENTER_CRITICAL(&audioMux); m=audioMetrics; portEXIT_CRITICAL(&audioMux);
-  Serial.printf("[AUDIO] task=%d ready=%d init_errors=%lu sent=%lu send_errors=%lu read_errors=%lu discarded=%lu crypto_errors=%lu first_frame_us=%lu max_frame_work_us=%lu\n",
-    audioStarted,m.ready,(unsigned long)m.initErrors,(unsigned long)m.sent,(unsigned long)m.sendErrors,(unsigned long)m.readErrors,
+  Serial.printf("[AUDIO] task=%d pdm_open=%d pcm_stable=%d gate=%d init_errors=%lu sent=%lu send_errors=%lu read_errors=%lu discarded=%lu crypto_errors=%lu first_frame_us=%lu max_frame_work_us=%lu\n",
+    audioTask!=nullptr,m.open,m.stable,readAudioSnapshot().gate,(unsigned long)m.initErrors,(unsigned long)m.sent,(unsigned long)m.sendErrors,(unsigned long)m.readErrors,
     (unsigned long)m.discarded,(unsigned long)m.cryptoErrors,(unsigned long)m.firstFrameUs,(unsigned long)m.maxFrameUs);
 }

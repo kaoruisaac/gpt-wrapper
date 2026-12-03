@@ -5,25 +5,31 @@ Connect each normally open button between its pin and GND. PTT uses D0/GPIO1,
 Submit uses D1/GPIO2, and Switch Tabs uses **D3/GPIO4**. All use internal pullups.
 PDM CLK is GPIO42 and DATA is GPIO41, with 16kHz mono signed16 PCM and 320 samples
 per 20ms. LED GPIO21 is active low.
-Firmware **0.7.0** reports raw Submit/Switch GPIO evidence. Rust alone decides
+Firmware **0.8.0** reports raw Submit/Switch GPIO evidence. Rust alone decides
 single/combo and short/long actions. Existing X1 PTT controls, Combo, Host permission
 lease, P8AU AES-256-GCM audio, and Security-1 provisioning remain in place.
 The pairing blob layout/schema is unchanged; a valid existing formal PAIRED
 record is retained during a normal compatible upload. No erase-all is used.
 
-A separate core-0 PDM worker continuously drains idle samples and sends at most
-one frame in flight. It never shares mutable Strings or the control socket with
-the main loop. Session-derived HKDF / GCM material and the public synthetic packet
+A separate core-0 worker opens I2S/PDM on an eligible PTT DOWN or COMBO_RESUME
+while the Host prepares dictation. It waits for a notification between segments
+and sends at most one frame in flight. The main loop owns mutable session Strings
+and the control socket. The worker owns a separate audio socket.
+Session-derived HKDF / GCM material and the public synthetic packet
 are checked by the original prototype crypto self-test. Audio sequence allocation
 is consumed even when encryption/send fails; changing a press/Combo segment never
 resets the sequence. Raw PTT release / Submit press and permission/ACK expiry
-also close the worker gate immediately before send. No plaintext fallback exists.
+also close the worker gate immediately before send. I2S/DMA stop when capture
+ends, and GPIO42 stays low in idle and sleep. The microphone supply stays on.
+The worker drops settling frames and PCM from before the current transport
+grant. Init failure mutes that segment. A fresh eligible segment can retry.
+No plaintext fallback exists.
 
 DOWN requires current Dictation readiness, both buttons released since reconnect,
 and a fresh press. COMBO immediately pauses audio; releasing Submit first resumes
 the same press with a fresh audio segment; releasing PTT first finishes without
-sending. A five-second chord still performs the existing persistent physical reset,
-even without a Host. A fresh independent Submit requires Submit readiness, which
+sending. Outside wake recovery, a five-second chord performs the persistent
+physical reset even without a Host. A fresh independent Submit requires Submit readiness, which
 is separate from audio readiness. Permission lease expiry rotates the session;
 reconnection never resumes a held press.
 
@@ -38,6 +44,40 @@ atomic change of PTT/Submit/Switch/safety state. It makes no Submit/Switch gestu
 or action decisions and has no 100ms/400ms button policy. PTT local audio gating,
 suppress-send, five-second physical reset, and provisioning remain local safety
 responsibilities. Reconnect requires all-released evidence and a fresh press.
+
+## Runtime power and wake (0.8.0)
+
+- **Active** — Wi-Fi uses full performance during physical input and for five
+  seconds after release. Only PTT capture uses PDM.
+- **Standby** — After five seconds idle, Wi-Fi uses minimum Modem-sleep while
+  preserving the link and authenticated session. Any raw button press restores
+  full Wi-Fi performance before the button follows its ordinary path.
+- **Sleep** — After 30 minutes idle, with all keys released and reliable control
+  events settled, the device retires the session and stops both UDP sockets,
+  I2S/PDM and the Wi-Fi driver. The LED is off. ESP32-S3 explicit light sleep
+  uses GPIO1/2/4 as active-low EXT1 wake sources with internal pull-ups. The
+  desktop can show the device as offline during sleep.
+- **Wake/Reconnecting** — The wake press and all input during reconnection are
+  discarded, including reset chords. The device restarts Wi-Fi with its saved
+  pairing and establishes a fresh authenticated Host session. After version
+  and raw-button capability negotiation and a stable all-released sample,
+  fresh input is enabled. The LED flashes rapidly while waiting, lights for
+  600 ms when ready, then returns to its ordinary pattern. If the network or
+  Host stays unavailable, another 30 minutes of inactivity allows sleep again.
+  Outside this wake lifecycle, the physical reset chord still works offline.
+
+Capture stops on observable cancellation, including physical PTT release,
+Submit chord, loss of readiness, permission or ACK expiry, or a grant being
+revoked. Before the first grant, the current Host may silently reject PTT while
+continuing to report readiness. The worker can keep capturing until release or
+another observable stop condition, with the transport gate closed and PCM
+discarded throughout. Seeed documents the PDM pin assignments on the Sense
+expansion board. [Seeed microphone pinout](https://wiki.seeedstudio.com/xiao_esp32s3_sense_mic/)
+
+Hardware USB CDC remains best effort. While the chip sleeps, the PC may report a
+disconnected COM port. Replug the USB cable if the port fails to recover after
+GPIO wake. Use battery power with USB unplugged to assess normal battery
+runtime. [Espressif USB Serial/JTAG sleep behavior](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-guides/usb-serial-jtag-console.html)
 
 ## Host Submit + Switch arbitration and desktop shortcuts (0.7.0)
 
@@ -110,8 +150,8 @@ PTT STATE sequence barriers also reject delayed raw work predating that cancella
 
 Firmware has 64 reliable event slots plus separate PTT STATE and raw snapshot slots.
 Retries stay at 180ms, at most five sends, with the existing 1200ms ACK deadline.
-An exhausted queue revokes the session instead of dropping an edge. The loop adds
-no waits; it emits at most one raw packet per sampling pass, retaining the existing
+An exhausted queue revokes the session instead of dropping an edge. The running
+network loop emits at most one raw packet per sampling pass, retaining the existing
 bounded receive/retry loop and separate audio worker. Generic snapshots are 40/s;
 including ACKs, control payload is under about 20KB/s at maximum field widths,
 plus edge traffic/retries and existing PTT control traffic. Actual Wi-Fi jitter and
@@ -120,13 +160,13 @@ are not a hardware throughput measurement. ACK means delivery, not action succes
 
 ### Upgrade and compatibility
 
-**Upgrade the App first, then upload 0.7.0 using the explicit approval procedure
-below.** The new Host retains legacy `SUBMIT`, `SWITCH_TAB`, `SWITCH_DOWN/UP/CANCEL`,
+**Use a Host that supports `buttonEdges1`, then upload 0.8.0 using the approval
+procedure below.** The Host retains legacy `SUBMIT`, `SWITCH_TAB`, `SWITCH_DOWN/UP/CANCEL`,
 and 0.6.0 `submitSwitch1` / `SUBMIT_PRESS/TAP` / `TAB_*` behavior. Those firmware
 versions cannot supply missing raw edges; only `buttonEdges1` firmware moves all
 Submit/Switch decisions to Rust. New firmware emits no legacy Submit/Switch or
-TAB actions. An old Host cannot confirm `buttonEdges1`: Submit/Switch stay inactive,
-while PTT and physical reset remain available. Update the App and release both keys.
+TAB actions. A Host without `buttonEdges1` cannot rearm a device after light
+sleep. With a compatible Host, release all three keys to finish rearming.
 
 Pairing NVS, keys and schema remain unchanged. No automatic upload, erase or reset
 is performed. ESP32 V1 and Android are unchanged. Shared actions/shortcuts remain
@@ -140,14 +180,7 @@ are the relevant developer documentation updates.
 From the repository root, with Arduino CLI on PATH:
 
 ```powershell
-arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3:USBMode=hwcdc,CDCOnBoot=default --build-path .agent_temp/esp32-v2-submit-switch-combo/build-v2 'ESP32 V2/firmware'
-cargo test --manifest-path src-tauri/Cargo.toml --locked
-npx tsc --noEmit
-node --test tests/*.test.cjs src-tauri/tests/*.test.cjs
-clang++ -std=c++17 tests/esp32-tab-buttons.cpp -o .agent_temp/esp32-v2-submit-switch-combo/tab-buttons-test.exe
-& ./.agent_temp/esp32-v2-submit-switch-combo/tab-buttons-test.exe
-npm run frontend:build
-cargo build --manifest-path src-tauri/Cargo.toml --locked
+arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3:USBMode=hwcdc,CDCOnBoot=default --build-path .agent_temp/esp32-v2-power-saving/build-v2 'ESP32 V2/firmware'
 ```
 
 The Windows installation used for development has CLI at
@@ -177,7 +210,7 @@ After approval, identify the correct USB board with `arduino-cli board list`, th
 
 ```powershell
 $port = Read-Host 'Confirmed USB board port'
-arduino-cli upload --port $port --fqbn esp32:esp32:XIAO_ESP32S3:USBMode=hwcdc,CDCOnBoot=default --input-dir .agent_temp/esp32-v2-submit-switch-combo/build-v2 'ESP32 V2/firmware'
+arduino-cli upload --port $port --fqbn esp32:esp32:XIAO_ESP32S3:USBMode=hwcdc,CDCOnBoot=default --input-dir .agent_temp/esp32-v2-power-saving/build-v2 'ESP32 V2/firmware'
 ```
 
 `COM5` was only an enumeration candidate during development; confirm the attached
@@ -228,9 +261,31 @@ cleanup is continued at boot. Storage errors reject authorization. Forget only
 removes the current Windows user's local record and requires physical device reset
 before pairing again. It never removes Windows Bluetooth bonds.
 
-LED rhythms: provisioning short pulse each second, Identify 150 ms on/off,
-reconnecting 500 ms on/off, authenticated 80 ms per two seconds, reset countdown
-80 ms on/off. Confirm rhythms and all PTT/Combo behavior on real hardware.
+Provisioning uses a short pulse each second, Identify uses 150 ms on/off,
+ordinary reconnecting uses two short pulses per 1.5 seconds, authenticated idle
+uses 80 ms per two seconds and reset countdown uses 80 ms on/off. The wake
+reconnection pattern is described above.
+
+## Power-saving manual acceptance
+
+1. Use PTT, Submit, Switch and the existing short and long chords during Active
+   and Standby. Try a quick PTT release and repress, a held PTT and COMBO_RESUME.
+   Check speech onset for clipped words. The usable-PCM startup goal is under
+   200 ms, with an acceptance threshold under 500 ms. These times have not been
+   measured on hardware.
+2. Leave the paired device in Standby and confirm the Host stays connected
+   without repeated reconnections or permission timeouts. Press any key to
+   perform its normal action.
+3. After 30 idle minutes, check for an extinguished LED and an offline Host.
+   Wake separately with each of the three buttons. Check a held key and a
+   multi-key hold during wake or reconnection for unwanted actions or reset.
+   Once the ready pulse appears, use a fresh press.
+4. Restart the Host, interrupt and restore the AP, and confirm that the
+   device can sleep again after a failed wake reconnection. Verify that waking
+   and power cycling retain pairing. Check ordinary pairing and physical reset
+   separately.
+5. Fully charge the battery, disconnect USB, and observe runtime in ordinary
+   use. Hardware acceptance and battery measurements are pending.
 
 ## Security and implementation boundaries
 
