@@ -59,10 +59,135 @@ fn open(r: &Record, p: &[u8]) -> Option<Vec<u8>> {
             .to_vec(),
     )
 }
+pub(super) const BLE_PAIRING_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RuntimeStep {
+    AwaitingScan,
+    Scanning,
+    Advertisement,
+    Connecting,
+    Service,
+    Characteristics,
+    ControlSubscribed,
+    AudioSubscribed,
+    SessionActive,
+    ControlFrame,
+    Authenticated,
+    Version,
+    FinalProof,
+    IdleState,
+}
+
+pub(super) struct RuntimePairing {
+    pub device: String,
+    pub began: Instant,
+    pub deadline: Instant,
+    pub generation: u64,
+    pub link_alive: Option<Arc<AtomicBool>>,
+    pub attempts: u32,
+    pub reached: RuntimeStep,
+    pub last_error: Option<String>,
+    previous: Option<(u64, RuntimeStep)>,
+    history: VecDeque<String>,
+}
+
+impl RuntimePairing {
+    pub fn new(device: String) -> Self {
+        let began = Instant::now();
+        Self {
+            device,
+            began,
+            deadline: began + BLE_PAIRING_WINDOW,
+            generation: 0,
+            link_alive: None,
+            attempts: 0,
+            reached: RuntimeStep::AwaitingScan,
+            last_error: None,
+            previous: None,
+            history: VecDeque::new(),
+        }
+    }
+
+    pub fn active_generation(&self, generation: Option<u64>) -> bool {
+        generation == Some(self.generation)
+            && self
+                .link_alive
+                .as_ref()
+                .is_some_and(|alive| alive.load(Ordering::SeqCst))
+    }
+
+    pub fn report(&mut self, step: RuntimeStep) {
+        if self.previous == Some((self.generation, step)) {
+            return;
+        }
+        self.previous = Some((self.generation, step));
+        self.reached = self.reached.max(step);
+        self.log(format!("step={step:?}"));
+    }
+
+    pub fn error(&mut self, reason: &str) {
+        if self.last_error.as_deref() != Some(reason) {
+            self.log(format!("error={reason}"));
+        }
+        self.last_error = Some(reason.into());
+    }
+
+    fn log(&mut self, event: String) {
+        let entry = format!(
+            "{event} generation={} attempt={} elapsed_ms={}",
+            self.generation,
+            self.attempts,
+            self.began.elapsed().as_millis()
+        );
+        if self.history.len() >= 24 {
+            self.history.pop_front();
+        }
+        eprintln!("[esp32-pairing] ble_runtime {entry}");
+        self.history.push_back(entry);
+    }
+
+    pub fn history(&self) -> String {
+        self.history.iter().cloned().collect::<Vec<_>>().join(" / ")
+    }
+
+    pub fn timeout(&self, proof: bool, fresh: bool) -> &'static str {
+        if self.reached < RuntimeStep::Advertisement {
+            "ble_runtime_discovery_timeout"
+        } else if self.reached < RuntimeStep::SessionActive {
+            "ble_runtime_gatt_failed"
+        } else if self.reached < RuntimeStep::Version {
+            "ble_runtime_auth_timeout"
+        } else if !proof {
+            "ble_runtime_final_proof_timeout"
+        } else if !fresh {
+            "ble_runtime_idle_state_timeout"
+        } else {
+            "ble_runtime_completion_timeout"
+        }
+    }
+}
+
+pub(super) fn runtime_step(shared: &Mutex<HostState>, endpoint: &Endpoint, step: RuntimeStep) {
+    if let Endpoint::Ble { device, generation } = endpoint {
+        if let Ok(mut h) = shared.lock() {
+            if let Some(p) = h
+                .ble_pairing
+                .as_mut()
+                .filter(|p| p.device == *device && p.generation == *generation)
+            {
+                p.report(step);
+            }
+        }
+    }
+}
+
 struct Route {
     generation: u64,
     send: SyncSender<Vec<u8>>,
     alive: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
 }
 type Routes = Arc<Mutex<HashMap<String, Route>>>;
 struct Packet {
@@ -125,6 +250,11 @@ impl Mux {
                     return;
                 }
             };
+            if let Ok(mut h) = shared.lock() {
+                h.ble_discovery_worker = Some(thread::current());
+            }
+            let mut priority = None;
+            let mut retry_candidate_at = Instant::now();
             let mut delay = 5u64;
             let mut next = Instant::now();
             while !stop.load(Ordering::SeqCst) && manager_lifetime.load(Ordering::SeqCst) {
@@ -132,8 +262,33 @@ impl Mux {
                     next = Instant::now();
                     delay = 5;
                 }
-                if Instant::now() < next || ble::ENROLLING.load(Ordering::SeqCst) {
-                    thread::sleep(Duration::from_millis(100));
+                let focus = || {
+                    shared.lock().ok().and_then(|h| {
+                        h.ble_pairing
+                            .as_ref()
+                            .filter(|p| {
+                                p.deadline > Instant::now() && h.records.contains_key(&p.device)
+                            })
+                            .map(|p| (p.device.clone(), p.deadline))
+                    })
+                };
+                let pairing = focus();
+                if pairing != priority {
+                    priority = pairing.clone();
+                    retry_candidate_at = Instant::now();
+                    next = retry_candidate_at;
+                    delay = 5;
+                }
+                let candidate_missing = pairing
+                    .as_ref()
+                    .is_some_and(|(id, _)| !all_routes.lock().is_ok_and(|m| m.contains_key(id)));
+                let next_scan = if candidate_missing {
+                    retry_candidate_at
+                } else {
+                    next
+                };
+                if Instant::now() < next_scan || ble::ENROLLING.load(Ordering::SeqCst) {
+                    thread::park_timeout(Duration::from_millis(100));
                     continue;
                 }
                 let records = shared
@@ -143,23 +298,22 @@ impl Mux {
                             .values()
                             .filter(|r| {
                                 r.transport == Transport::Ble
-                                    && r.state != super::store::PairState::Quarantined
+                                    && (r.state == super::store::PairState::Paired
+                                        || pairing.as_ref().is_some_and(|(id, _)| id == &r.device))
                             })
                             .cloned()
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
                 if let Ok(mut routes) = all_routes.lock() {
-                    routes.retain(|id, r| {
-                        let keep = r.alive.load(Ordering::SeqCst)
-                            && records.iter().any(|p| &p.device == id);
-                        if !keep {
-                            r.alive.store(false, Ordering::SeqCst);
+                    for (id, route) in routes.iter_mut() {
+                        if !records.iter().any(|record| &record.device == id) {
+                            route.alive.store(false, Ordering::SeqCst);
                         }
-                        keep
-                    });
+                    }
                 }
                 if records.is_empty() {
+                    thread::park_timeout(Duration::from_millis(100));
                     next = Instant::now() + Duration::from_secs(1);
                     continue;
                 }
@@ -174,14 +328,47 @@ impl Mux {
                     thread::sleep(Duration::from_millis(100));
                     continue;
                 };
-                let targets = ble::runtime_scan();
+                let candidate = pairing.as_ref().filter(|_| candidate_missing);
+                if candidate.is_some() {
+                    if let Ok(mut h) = shared.lock() {
+                        if let Some(p) = h.ble_pairing.as_mut() {
+                            p.report(RuntimeStep::Scanning);
+                        }
+                    }
+                }
+                let targets = ble::runtime_scan(
+                    Duration::from_secs(if candidate.is_some() { 2 } else { 5 }),
+                    &|| {
+                        manager_lifetime.load(Ordering::SeqCst)
+                            && !stop.load(Ordering::SeqCst)
+                            && !ble::ENROLLING.load(Ordering::SeqCst)
+                            && focus() == pairing
+                            && (candidate_missing
+                                || pairing.as_ref().is_none_or(|(id, _)| {
+                                    all_routes.lock().is_ok_and(|m| m.contains_key(id))
+                                }))
+                    },
+                );
+                drop(_scan);
+                if candidate.is_some() {
+                    retry_candidate_at = Instant::now() + Duration::from_millis(300);
+                }
+                if focus() != pairing {
+                    continue;
+                }
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
                 match targets {
                     Err(e) => {
                         if let Ok(mut h) = shared.lock() {
-                            h.ble_error = Some(e);
+                            if candidate.is_some() {
+                                if let Some(p) = h.ble_pairing.as_mut() {
+                                    p.error(&e);
+                                }
+                            } else {
+                                h.ble_error = Some(e);
+                            }
                         }
                     }
                     Ok(targets) => {
@@ -190,19 +377,47 @@ impl Mux {
                             {
                                 break;
                             }
+                            if candidate.is_some_and(|(id, _)| id != &r.device) {
+                                continue;
+                            }
                             if all_routes.lock().is_ok_and(|m| m.contains_key(&r.device)) {
                                 continue;
                             }
                             // Name is only a bounded candidate filter; signed pair-key proof authenticates it.
                             let name = format!("GPTW_BLE_{}", &r.device[6..]);
-                            let Some(target) = targets.iter().find(|t| t.name == name).cloned()
-                            else {
+                            let matching: Vec<_> =
+                                targets.iter().filter(|t| t.name == name).collect();
+                            if matching.is_empty() {
+                                if candidate.is_some() {
+                                    if let Ok(mut h) = shared.lock() {
+                                        if let Some(p) = h.ble_pairing.as_mut() {
+                                            p.error("ble_runtime_scan_no_match");
+                                        }
+                                    }
+                                }
                                 continue;
-                            };
+                            }
                             static GENERATION: AtomicU64 = AtomicU64::new(1);
                             let generation = GENERATION.fetch_add(1, Ordering::SeqCst);
-                            let (send, receive) = mpsc::sync_channel::<Vec<u8>>(64);
                             let alive = Arc::new(AtomicBool::new(true));
+                            let mut target = matching[0].clone();
+                            if candidate.is_some() {
+                                if let Ok(mut h) = shared.lock() {
+                                    if let Some(p) =
+                                        h.ble_pairing.as_mut().filter(|p| p.device == r.device)
+                                    {
+                                        target =
+                                            matching[p.attempts as usize % matching.len()].clone();
+                                        p.generation = generation;
+                                        p.link_alive = Some(alive.clone());
+                                        p.attempts += 1;
+                                        p.report(RuntimeStep::Advertisement);
+                                    }
+                                }
+                            }
+                            let pairing_deadline = candidate.map(|(_, deadline)| *deadline);
+                            let (send, receive) = mpsc::sync_channel::<Vec<u8>>(64);
+                            let ready = Arc::new(AtomicBool::new(false));
                             if let Ok(mut m) = all_routes.lock() {
                                 m.insert(
                                     r.device.clone(),
@@ -210,6 +425,7 @@ impl Mux {
                                         generation,
                                         send,
                                         alive: alive.clone(),
+                                        ready: ready.clone(),
                                     },
                                 );
                             }
@@ -222,22 +438,63 @@ impl Mux {
                             thread::spawn(move || {
                                 let result = (|| -> Result<(), String> {
                                     let _apartment = ble::Apartment::enter()?;
+                                    let endpoint = Endpoint::Ble {
+                                        device: r.device.clone(),
+                                        generation,
+                                    };
+                                    let now = Instant::now();
+                                    let connect_deadline = pairing_deadline
+                                        .map_or(now + Duration::from_secs(20), |deadline| {
+                                            deadline.min(now + Duration::from_secs(8))
+                                        });
+                                    let active = || {
+                                        !stop.load(Ordering::SeqCst)
+                                            && lifetime.load(Ordering::SeqCst)
+                                            && alive.load(Ordering::SeqCst)
+                                            && !ble::ENROLLING.load(Ordering::SeqCst)
+                                            && Instant::now() < connect_deadline
+                                            && shared.lock().is_ok_and(|h| {
+                                                h.records
+                                                    .get(&r.device)
+                                                    .is_some_and(|n| n.pair_id == r.pair_id)
+                                                    && h.ble_pairing.as_ref().is_none_or(|p| {
+                                                        p.device == r.device
+                                                            || p.deadline <= Instant::now()
+                                                            || routes.lock().is_ok_and(|m| {
+                                                                m.get(&p.device).is_some_and(
+                                                                    |route| {
+                                                                        route
+                                                                            .ready
+                                                                            .load(Ordering::SeqCst)
+                                                                    },
+                                                                )
+                                                            })
+                                                    })
+                                            })
+                                    };
                                     let link = {
-                                        let _discovery = ble::DISCOVERY
-                                            .lock()
-                                            .map_err(|_| "ble_discovery_lock")?;
-                                        if ble::ENROLLING.load(Ordering::SeqCst)
-                                            || stop.load(Ordering::SeqCst)
-                                        {
-                                            return Ok(());
-                                        }
-                                        ble::RuntimeLink::connect(&target, &|| {
-                                            !stop.load(Ordering::SeqCst)
-                                                && lifetime.load(Ordering::SeqCst)
-                                                && alive.load(Ordering::SeqCst)
-                                        })?
+                                        let guard = loop {
+                                            if !active() {
+                                                return Err(
+                                                    "ble_runtime_connect_cancelled_or_deadline"
+                                                        .into(),
+                                                );
+                                            }
+                                            if let Ok(guard) = ble::DISCOVERY.try_lock() {
+                                                break guard;
+                                            }
+                                            thread::sleep(Duration::from_millis(20));
+                                        };
+                                        runtime_step(&shared, &endpoint, RuntimeStep::Connecting);
+                                        let step = |step| runtime_step(&shared, &endpoint, step);
+                                        let result =
+                                            ble::RuntimeLink::connect(&target, &active, &step);
+                                        drop(guard);
+                                        result?
                                     };
                                     let payload = link.payload()?.clamp(20, 512);
+                                    let writer = link.writer()?;
+                                    ready.store(true, Ordering::SeqCst);
                                     if let Ok(mut h) = shared.lock() {
                                         h.ble_error = None;
                                         h.ble_status.insert(
@@ -245,18 +502,13 @@ impl Mux {
                                             format!("GATT subscribed; ATT payload {payload}"),
                                         );
                                     }
-                                    let endpoint = Endpoint::Ble {
-                                        device: r.device.clone(),
-                                        generation,
-                                    };
-                                    let writer = link.writer()?;
                                     let writer_alive = alive.clone();
                                     let writer_stop = stop.clone();
                                     let writer_lifetime = lifetime.clone();
                                     let writer_record = r.clone();
                                     let writer_failure = Arc::new(Mutex::new(None::<String>));
                                     let failure = writer_failure.clone();
-                                    thread::spawn(move || {
+                                    let writer_thread = thread::spawn(move || {
                                         let result = (|| -> Result<(), String> {
                                             let _apartment = ble::Apartment::enter()?;
                                             let mut id = 0u32;
@@ -302,33 +554,66 @@ impl Mux {
                                         writer_alive.store(false, Ordering::SeqCst);
                                     });
                                     let mut decoder = Decoder::default();
-
-                                    while !stop.load(Ordering::SeqCst)
-                                        && lifetime.load(Ordering::SeqCst)
-                                        && alive.load(Ordering::SeqCst)
-                                    {
-                                        let valid_record = shared.lock().is_ok_and(|h| {
-                                            h.records.get(&r.device).is_some_and(|n| {
-                                                n.transport == r.transport
-                                                    && n.pair_id == r.pair_id
-                                                    && n.key == r.key
-                                            })
-                                        });
-                                        if !valid_record {
-                                            break;
-                                        }
-                                        for _ in 0..192 {
-                                            let Some((channel, p)) = link.receive()? else {
+                                    let mut first_control = false;
+                                    let ready_at = Instant::now();
+                                    let receive_result = (|| -> Result<(), String> {
+                                        while !stop.load(Ordering::SeqCst)
+                                            && lifetime.load(Ordering::SeqCst)
+                                            && alive.load(Ordering::SeqCst)
+                                        {
+                                            let valid_record = shared.lock().is_ok_and(|h| {
+                                                h.records.get(&r.device).is_some_and(|n| {
+                                                    n.transport == r.transport
+                                                        && n.pair_id == r.pair_id
+                                                        && n.key == r.key
+                                                })
+                                            });
+                                            if !valid_record {
                                                 break;
-                                            };
-                                            if let Some((kind, bytes)) =
-                                                decoder.receive(&p, Instant::now())
-                                            {
-                                                if kind != channel {
-                                                    continue;
+                                            }
+                                            if let Some(deadline) = pairing_deadline {
+                                                let awaiting = shared.lock().is_ok_and(|h| {
+                                                    h.ble_pairing.as_ref().is_some_and(|p| {
+                                                        p.device == r.device
+                                                            && p.generation == generation
+                                                    })
+                                                });
+                                                if awaiting
+                                                    && (Instant::now() >= deadline
+                                                        || ready_at.elapsed()
+                                                            >= Duration::from_secs(8))
+                                                {
+                                                    return Err(if first_control {
+                                                        "ble_runtime_attempt_expired"
+                                                    } else {
+                                                        "ble_runtime_control_timeout"
+                                                    }
+                                                    .into());
                                                 }
-                                                if kind == 1 {
-                                                    if let Some(bytes) = open(&r, &bytes) {
+                                            }
+                                            for _ in 0..192 {
+                                                let Some((channel, fragment)) = link.receive()?
+                                                else {
+                                                    break;
+                                                };
+                                                let Some((kind, bytes)) =
+                                                    decoder.receive(&fragment, Instant::now())
+                                                else {
+                                                    continue;
+                                                };
+                                                match (kind, channel) {
+                                                    (1, 1) => {
+                                                        let Some(bytes) = open(&r, &bytes) else {
+                                                            continue;
+                                                        };
+                                                        if !first_control {
+                                                            first_control = true;
+                                                            runtime_step(
+                                                                &shared,
+                                                                &endpoint,
+                                                                RuntimeStep::ControlFrame,
+                                                            );
+                                                        }
                                                         tx.try_send(Packet {
                                                             endpoint: endpoint.clone(),
                                                             bytes,
@@ -336,23 +621,26 @@ impl Mux {
                                                         })
                                                         .map_err(|_| "ble_control_queue_overflow")?;
                                                     }
-                                                } else {
-                                                    atx.push(Packet {
+                                                    (2, 2) => atx.push(Packet {
                                                         endpoint: endpoint.clone(),
                                                         bytes,
                                                         at: Instant::now(),
-                                                    });
+                                                    }),
+                                                    _ => {}
                                                 }
                                             }
+                                            thread::sleep(Duration::from_millis(2));
                                         }
-                                        thread::sleep(Duration::from_millis(2));
-                                    }
+                                        Ok(())
+                                    })();
+                                    alive.store(false, Ordering::SeqCst);
+                                    let _ = writer_thread.join();
                                     if let Ok(mut failure) = writer_failure.lock() {
                                         if let Some(e) = failure.take() {
                                             return Err(e);
                                         }
                                     }
-                                    Ok(())
+                                    receive_result
                                 })();
                                 alive.store(false, Ordering::SeqCst);
                                 if let Ok(mut m) = routes.lock() {
@@ -362,10 +650,18 @@ impl Mux {
                                     }
                                 }
                                 if let Ok(mut h) = shared.lock() {
-                                    h.ble_status.insert(
-                                        r.device.clone(),
-                                        result.err().unwrap_or_else(|| "Disconnected".into()),
-                                    );
+                                    let reason = result
+                                        .err()
+                                        .unwrap_or_else(|| "ble_runtime_disconnected".into());
+                                    if let Some(p) = h.ble_pairing.as_mut().filter(|p| {
+                                        p.device == r.device && p.generation == generation
+                                    }) {
+                                        p.error(&reason);
+                                    }
+                                    h.ble_status.insert(r.device.clone(), reason);
+                                    if let Some(worker) = &h.ble_discovery_worker {
+                                        worker.unpark();
+                                    }
                                 }
                             });
                         }
@@ -394,6 +690,11 @@ impl Mux {
     }
     pub fn retry(&mut self, shared: &Arc<Mutex<HostState>>) {
         self.wake.store(true, Ordering::SeqCst);
+        if let Ok(h) = shared.lock() {
+            if let Some(worker) = &h.ble_discovery_worker {
+                worker.unpark();
+            }
+        }
         if self.control.is_some() && self.audio.is_some() {
             return;
         }
@@ -424,8 +725,11 @@ impl Mux {
         match ep {
             Endpoint::Wifi(_) => self.control.is_some(),
             Endpoint::Ble { device, generation } => self.routes.lock().is_ok_and(|m| {
-                m.get(device)
-                    .is_some_and(|r| r.generation == *generation && r.alive.load(Ordering::SeqCst))
+                m.get(device).is_some_and(|r| {
+                    r.generation == *generation
+                        && r.alive.load(Ordering::SeqCst)
+                        && r.ready.load(Ordering::SeqCst)
+                })
             }),
         }
     }
@@ -449,7 +753,11 @@ impl Mux {
                 let routes = self.routes.lock().map_err(|_| unavailable())?;
                 let r = routes
                     .get(&device)
-                    .filter(|r| r.generation == generation && r.alive.load(Ordering::SeqCst))
+                    .filter(|r| {
+                        r.generation == generation
+                            && r.alive.load(Ordering::SeqCst)
+                            && r.ready.load(Ordering::SeqCst)
+                    })
                     .ok_or_else(unavailable)?;
                 r.send.try_send(p.to_vec()).map_err(|_| {
                     r.alive.store(false, Ordering::SeqCst);
@@ -573,6 +881,7 @@ mod isolation_tests {
                 generation: 5,
                 send,
                 alive: Arc::new(AtomicBool::new(true)),
+                ready: Arc::new(AtomicBool::new(true)),
             },
         )])));
         (
@@ -590,6 +899,23 @@ mod isolation_tests {
             receive,
             endpoint,
         )
+    }
+    #[test]
+    fn pending_ble_route_carries_no_control_until_gatt_is_ready() {
+        let (mux, tx, _, _, endpoint) = isolated();
+        let ready = mux.routes.lock().unwrap()["AABBCCDDEEFF"].ready.clone();
+        ready.store(false, Ordering::SeqCst);
+        assert!(!mux.active(&endpoint));
+        assert!(mux.send_to(b"control", endpoint.clone()).is_err());
+        tx.try_send(Packet {
+            endpoint: endpoint.clone(),
+            bytes: vec![42],
+            at: Instant::now(),
+        })
+        .unwrap();
+        assert!(mux.recv_from(&mut [0; 1]).is_err());
+        ready.store(true, Ordering::SeqCst);
+        assert!(mux.active(&endpoint));
     }
     #[test]
     fn unavailable_udp_does_not_block_ble_and_old_generations_are_discarded() {

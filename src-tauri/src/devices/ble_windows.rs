@@ -1,3 +1,4 @@
+use super::super::transport::RuntimeStep;
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -11,7 +12,7 @@ use windows::{
         Advertisement::{
             BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
         },
-        BluetoothCacheMode, BluetoothLEDevice,
+        BluetoothAddressType, BluetoothCacheMode, BluetoothLEDevice,
         GenericAttributeProfile::{
             GattCharacteristic, GattCommunicationStatus, GattDeviceService, GattSession,
             GattSessionStatus,
@@ -126,68 +127,113 @@ pub struct Target {
     pub id: String,
     pub name: String,
     pub address: u64,
+    #[serde(skip)]
+    address_type: BluetoothAddressType,
 }
 pub fn scan() -> Result<Vec<Target>, String> {
     let _guard = super::DISCOVERY.lock().map_err(|_| "ble_discovery_lock")?;
-    scan_named(false)
+    scan_named(false, Duration::from_secs(5), &|| true)
 }
-pub fn runtime_scan() -> Result<Vec<Target>, String> {
-    scan_named(true)
+pub fn runtime_scan(duration: Duration, active: &dyn Fn() -> bool) -> Result<Vec<Target>, String> {
+    scan_named(true, duration, active)
 }
-fn scan_named(runtime_mode: bool) -> Result<Vec<Target>, String> {
-    let found = Arc::new(Mutex::new(HashMap::<u64, Target>::new()));
+fn scan_named(
+    runtime_mode: bool,
+    duration: Duration,
+    active: &dyn Fn() -> bool,
+) -> Result<Vec<Target>, String> {
+    #[derive(Default)]
+    struct Report {
+        name: Option<String>,
+        runtime_uuid: bool,
+    }
+    let found = Arc::new(Mutex::new(HashMap::<(u64, i32), Report>::new()));
     let shared = found.clone();
-    let w = win(BluetoothLEAdvertisementWatcher::new())?;
-    win(w.SetScanningMode(
-        windows::Devices::Bluetooth::Advertisement::BluetoothLEScanningMode::Active,
-    ))?;
-    let token = win(w.Received(&TypedEventHandler::<
-        BluetoothLEAdvertisementWatcher,
-        BluetoothLEAdvertisementReceivedEventArgs,
-    >::new(move |_, args| {
-        if let Some(a) = args.as_ref() {
-            let name = a.Advertisement()?.LocalName()?.to_string();
-            if name.starts_with(if runtime_mode {
-                "GPTW_BLE_"
-            } else {
-                "PROV_GPT_"
-            }) {
-                let address = a.BluetoothAddress()?;
-                if let Ok(mut f) = shared.lock() {
-                    if f.len() < 64 {
-                        f.insert(
-                            address,
-                            Target {
-                                id: format!("{address:012X}"),
-                                name,
-                                address,
-                            },
-                        );
+    let w = win_at("scan_create", BluetoothLEAdvertisementWatcher::new())?;
+    win_at(
+        "scan_active",
+        w.SetScanningMode(
+            windows::Devices::Bluetooth::Advertisement::BluetoothLEScanningMode::Active,
+        ),
+    )?;
+    let token = win_at(
+        "scan_received",
+        w.Received(&TypedEventHandler::<
+            BluetoothLEAdvertisementWatcher,
+            BluetoothLEAdvertisementReceivedEventArgs,
+        >::new(move |_, args| {
+            if let Some(a) = args.as_ref() {
+                let adv = a.Advertisement()?;
+                let name = adv.LocalName()?.to_string();
+                let match_name = name.starts_with(if runtime_mode {
+                    "GPTW_BLE_"
+                } else {
+                    "PROV_GPT_"
+                });
+                let has_uuid = runtime_mode
+                    && adv
+                        .ServiceUuids()?
+                        .into_iter()
+                        .any(|uuid| uuid == RUNTIME_SERVICE);
+                if match_name || has_uuid {
+                    let address = a.BluetoothAddress()?;
+                    let address_type = a
+                        .BluetoothAddressType()
+                        .unwrap_or(BluetoothAddressType::Unspecified);
+                    if let Ok(mut f) = shared.lock() {
+                        let key = (address, address_type.0);
+                        if f.contains_key(&key) || f.len() < 64 {
+                            let report = f.entry(key).or_default();
+                            if match_name {
+                                report.name = Some(name);
+                            }
+                            report.runtime_uuid |= has_uuid;
+                        }
                     }
                 }
             }
+            Ok(())
+        })),
+    )?;
+    let start = win_at("scan_start", w.Start());
+    if start.is_ok() {
+        let began = std::time::Instant::now();
+        while active() && began.elapsed() < duration {
+            thread::sleep(Duration::from_millis(40));
         }
-        Ok(())
-    })))?;
-    win(w.Start())?;
-    thread::sleep(Duration::from_secs(5));
-    let result = win(w.Stop());
+    }
+    let result = win_at("scan_stop", w.Stop());
     let _ = w.RemoveReceived(token);
+    start?;
     result?;
     let mut out: Vec<_> = found
         .lock()
         .map_err(|_| "ble_scan_lock")?
-        .values()
-        .cloned()
+        .iter()
+        .filter_map(|(&(address, address_type), report)| {
+            if runtime_mode && !report.runtime_uuid {
+                return None;
+            }
+            Some(Target {
+                id: format!("{address:012X}"),
+                name: report.name.clone()?,
+                address,
+                address_type: BluetoothAddressType(address_type),
+            })
+        })
         .collect();
-    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out.sort_by(|a, b| {
+        a.id.cmp(&b.id)
+            .then(a.address_type.0.cmp(&b.address_type.0))
+    });
     Ok(out)
 }
 fn gatt_failure(operation: &str, status: GattCommunicationStatus, protocol: Option<u8>) -> String {
-    let att = protocol
-        .map(|value| format!("{value:02X}"))
-        .unwrap_or_else(|| "none".into());
-    format!("ble_{operation}_failed_status_{}_att_{att}", status.0)
+    let code = format!("ble_{operation}_failed_status_{}", status.0);
+    match protocol {
+        Some(att) => format!("{code}_att_{att:02X}"),
+        None => code,
+    }
 }
 fn retry_discovery(reason: &str) -> bool {
     reason == "ble_session_inactive"
@@ -400,6 +446,63 @@ impl Transport {
 mod tests {
     use super::*;
     #[test]
+    fn runtime_service_selection_accepts_only_one_exact_uuid_in_any_order() {
+        let gap = GUID::from_u128(0x00001800_0000_1000_8000_00805f9b34fb);
+        let gatt = GUID::from_u128(0x00001801_0000_1000_8000_00805f9b34fb);
+        for uuids in [
+            vec![RUNTIME_SERVICE],
+            vec![RUNTIME_SERVICE, gap, gatt],
+            vec![gap, RUNTIME_SERVICE, gatt],
+            vec![gatt, gap, RUNTIME_SERVICE],
+        ] {
+            let expected = uuids
+                .iter()
+                .position(|uuid| *uuid == RUNTIME_SERVICE)
+                .unwrap();
+            let mut count = 0;
+            assert_eq!(
+                select_runtime_service(uuids.into_iter().map(Ok), &mut count),
+                Ok(expected)
+            );
+            assert_eq!(count, 1);
+        }
+        for (uuids, expected_count) in [
+            (vec![], 0),
+            (vec![gap, gatt, RUNTIME_WRITE], 0),
+            (vec![RUNTIME_SERVICE, gap, RUNTIME_SERVICE], 2),
+        ] {
+            let mut count = 0;
+            assert_eq!(
+                select_runtime_service(uuids.into_iter().map(Ok), &mut count).unwrap_err(),
+                "ble_runtime_service_missing_or_ambiguous"
+            );
+            assert_eq!(count, expected_count);
+        }
+    }
+
+    #[test]
+    fn runtime_service_selection_preserves_uuid_read_errors() {
+        let failure = win_at::<GUID>(
+            "runtime_service_uuid",
+            Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x80070005u32 as i32,
+            ))),
+        );
+        for prefix in [
+            vec![],
+            vec![Ok(RUNTIME_SERVICE)],
+            vec![Ok(RUNTIME_SERVICE), Ok(RUNTIME_SERVICE)],
+        ] {
+            let mut count = 0;
+            assert_eq!(
+                select_runtime_service(prefix.into_iter().chain([failure.clone()]), &mut count)
+                    .unwrap_err(),
+                "ble_runtime_service_uuid_failed_hresult_80070005"
+            );
+        }
+    }
+
+    #[test]
     fn discovery_retry_is_bounded_and_never_replays_security_failures() {
         let mut attempts = 0;
         let mut waits = 0;
@@ -449,25 +552,26 @@ fn runtime_wait<T: windows::core::RuntimeType>(
     operation: windows_future::IAsyncOperation<T>,
     timeout: Duration,
 ) -> Result<T, String> {
-    runtime_wait_with(operation, timeout, &|| true)
+    runtime_wait_with("runtime_write", operation, timeout, &|| true)
 }
 fn runtime_wait_with<T: windows::core::RuntimeType>(
+    label: &str,
     operation: windows_future::IAsyncOperation<T>,
     timeout: Duration,
     active: &dyn Fn() -> bool,
 ) -> Result<T, String> {
     let until = std::time::Instant::now() + timeout;
     loop {
-        if win(operation.Status())? != windows_future::AsyncStatus::Started {
-            return win(operation.GetResults());
+        if win_at(label, operation.Status())? != windows_future::AsyncStatus::Started {
+            return win_at(label, operation.GetResults());
         }
         if !active() {
             let _ = operation.Cancel();
-            return Err("ble_runtime_cancelled".into());
+            return Err(format!("ble_{label}_cancelled_or_deadline"));
         }
         if std::time::Instant::now() >= until {
             let _ = operation.Cancel();
-            return Err("ble_runtime_operation_timeout".into());
+            return Err(format!("ble_{label}_timeout"));
         }
         thread::sleep(Duration::from_millis(2));
     }
@@ -477,6 +581,25 @@ const RUNTIME_SERVICE: GUID = GUID::from_u128(0x9f7a1000_6d36_4b9a_a3e0_38a02a72
 const RUNTIME_WRITE: GUID = GUID::from_u128(0x9f7a1001_6d36_4b9a_a3e0_38a02a72b901);
 const RUNTIME_CONTROL: GUID = GUID::from_u128(0x9f7a1002_6d36_4b9a_a3e0_38a02a72b901);
 const RUNTIME_AUDIO: GUID = GUID::from_u128(0x9f7a1003_6d36_4b9a_a3e0_38a02a72b901);
+// Inspect every UUID, including after a duplicate, so read failures stay visible.
+fn select_runtime_service(
+    uuids: impl IntoIterator<Item = Result<GUID, String>>,
+    match_count: &mut usize,
+) -> Result<usize, String> {
+    *match_count = 0;
+    let mut selected = None;
+    for (index, uuid) in uuids.into_iter().enumerate() {
+        if uuid? == RUNTIME_SERVICE {
+            *match_count += 1;
+            selected = Some(index);
+        }
+    }
+    match selected {
+        Some(index) if *match_count == 1 => Ok(index),
+        _ => Err("ble_runtime_service_missing_or_ambiguous".into()),
+    }
+}
+
 pub struct RuntimeLink {
     owner: Transport,
     write: Option<GattCharacteristic>,
@@ -486,13 +609,29 @@ pub struct RuntimeLink {
     session_status_token: Option<i64>,
 }
 impl RuntimeLink {
-    pub fn connect(target: &Target, active: &dyn Fn() -> bool) -> Result<Self, String> {
+    pub fn connect(
+        target: &Target,
+        active: &dyn Fn() -> bool,
+        step: &dyn Fn(RuntimeStep),
+    ) -> Result<Self, String> {
         use windows::Devices::Bluetooth::GenericAttributeProfile::{
-            GattClientCharacteristicConfigurationDescriptorValue as Cccd, GattValueChangedEventArgs,
+            GattCharacteristicProperties as Properties,
+            GattClientCharacteristicConfigurationDescriptorValue as Cccd,
+            GattValueChangedEventArgs,
+        };
+        let timeout = Duration::from_secs(10);
+        let open = if target.address_type == BluetoothAddressType::Unspecified {
+            BluetoothLEDevice::FromBluetoothAddressAsync(target.address)
+        } else {
+            BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(
+                target.address,
+                target.address_type,
+            )
         };
         let device = runtime_wait_with(
-            win(BluetoothLEDevice::FromBluetoothAddressAsync(target.address))?,
-            Duration::from_secs(10),
+            "runtime_open",
+            win_at("runtime_open", open)?,
+            timeout,
             active,
         )?;
         let (inbox, notifications) = super::Inbox::new();
@@ -509,52 +648,131 @@ impl RuntimeLink {
             device_status_token: None,
             session_status_token: None,
         };
-        let id = win(link.owner.device.BluetoothDeviceId())?;
+        let id = win_at("runtime_device_id", link.owner.device.BluetoothDeviceId())?;
         let session = runtime_wait_with(
-            win(GattSession::FromDeviceIdAsync(&id))?,
-            Duration::from_secs(10),
+            "runtime_session",
+            win_at("runtime_session", GattSession::FromDeviceIdAsync(&id))?,
+            timeout,
             active,
         )?;
-        win(session.SetMaintainConnection(true))?;
-        link.owner.session = Some(session);
-        let result = runtime_wait_with(
-            win(link.owner.device.GetGattServicesForUuidWithCacheModeAsync(
-                RUNTIME_SERVICE,
-                BluetoothCacheMode::Uncached,
-            ))?,
-            Duration::from_secs(10),
-            active,
-        )?;
-        if win(result.Status())? != GattCommunicationStatus::Success {
-            return Err("ble_runtime_service_unavailable".into());
+        link.owner.session = Some(session.clone());
+        if !win_at("runtime_maintain", session.CanMaintainConnection())? {
+            return Err("ble_runtime_session_cannot_maintain".into());
         }
-        for service in win(result.Services())? {
-            link.owner.services.push(service);
-        }
-        for service in &link.owner.services {
+        win_at("runtime_maintain", session.SetMaintainConnection(true))?;
+        let discovery_started = std::time::Instant::now();
+        let mut total_service_count = None;
+        let mut runtime_match_count = 0;
+        let mut discovery_status = None;
+        let selected = (|| {
             let result = runtime_wait_with(
-                win(service.GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached))?,
-                Duration::from_secs(10),
+                "runtime_service",
+                win_at(
+                    "runtime_service",
+                    link.owner
+                        .device
+                        .GetGattServicesWithCacheModeAsync(BluetoothCacheMode::Uncached),
+                )?,
+                timeout,
                 active,
             )?;
-            if win(result.Status())? != GattCommunicationStatus::Success {
-                return Err("ble_runtime_characteristics".into());
+            let status = win_at("runtime_service_status", result.Status())?;
+            discovery_status = Some(status.0);
+            if status != GattCommunicationStatus::Success {
+                return Err(gatt_failure(
+                    "runtime_service",
+                    status,
+                    result.ProtocolError().ok().and_then(|e| e.Value().ok()),
+                ));
             }
-            for ch in win(result.Characteristics())? {
-                let uuid = win(ch.Uuid())?;
-                if uuid == RUNTIME_WRITE {
-                    link.write = Some(ch);
-                    continue;
-                }
-                let kind = if uuid == RUNTIME_CONTROL {
-                    1
-                } else if uuid == RUNTIME_AUDIO {
-                    2
-                } else {
-                    continue;
-                };
-                let queue = notifications.clone();
-                let token = win(ch.ValueChanged(&TypedEventHandler::<
+            let services = win_at("runtime_services", result.Services())?;
+            let count = win_at("runtime_services_count", services.Size())?;
+            total_service_count = Some(count);
+            // Own all services before reading UUIDs. Every exit uses Transport::drop,
+            // including UUID errors, missing/duplicate Runtime and later failures.
+            for index in 0..count {
+                link.owner
+                    .services
+                    .push(win_at("runtime_service_item", services.GetAt(index))?);
+            }
+            select_runtime_service(
+                link.owner
+                    .services
+                    .iter()
+                    .map(|service| win_at("runtime_service_uuid", service.Uuid())),
+                &mut runtime_match_count,
+            )
+        })();
+        let outcome = selected
+            .as_ref()
+            .map(|_| "success")
+            .unwrap_or_else(|error| error.as_str());
+        let hresult = outcome
+            .split("_hresult_")
+            .nth(1)
+            .unwrap_or(if selected.is_ok() {
+                "00000000"
+            } else {
+                "unavailable"
+            });
+        eprintln!("[esp32-pairing] ble_runtime discovery strategy=all_uncached total_service_count={total_service_count:?} runtime_match_count={runtime_match_count} status={discovery_status:?} hresult={hresult} elapsed_ms={} outcome={outcome}", discovery_started.elapsed().as_millis());
+        let service = &link.owner.services[selected?];
+        step(RuntimeStep::Service);
+        let result = runtime_wait_with(
+            "runtime_characteristics",
+            win_at(
+                "runtime_characteristics",
+                service.GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached),
+            )?,
+            timeout,
+            active,
+        )?;
+        let status = win_at("runtime_characteristics_status", result.Status())?;
+        if status != GattCommunicationStatus::Success {
+            return Err(gatt_failure(
+                "runtime_characteristics",
+                status,
+                result.ProtocolError().ok().and_then(|e| e.Value().ok()),
+            ));
+        }
+        let mut control = None;
+        let mut audio = None;
+        for ch in win_at("runtime_characteristic_list", result.Characteristics())? {
+            let uuid = win_at("runtime_characteristic_uuid", ch.Uuid())?;
+            let properties = win_at(
+                "runtime_characteristic_properties",
+                ch.CharacteristicProperties(),
+            )?;
+            if uuid == RUNTIME_WRITE && properties.contains(Properties::Write) {
+                link.write = Some(ch);
+            } else if uuid == RUNTIME_CONTROL && properties.contains(Properties::Notify) {
+                control = Some(ch);
+            } else if uuid == RUNTIME_AUDIO && properties.contains(Properties::Notify) {
+                audio = Some(ch);
+            }
+        }
+        if link.write.is_none() || control.is_none() || audio.is_none() {
+            return Err("ble_runtime_service_incomplete".into());
+        }
+        step(RuntimeStep::Characteristics);
+        for (ch, kind, label, milestone) in [
+            (
+                control.unwrap(),
+                1,
+                "runtime_control_subscribe",
+                RuntimeStep::ControlSubscribed,
+            ),
+            (
+                audio.unwrap(),
+                2,
+                "runtime_audio_subscribe",
+                RuntimeStep::AudioSubscribed,
+            ),
+        ] {
+            let queue = notifications.clone();
+            let token = win_at(
+                label,
+                ch.ValueChanged(&TypedEventHandler::<
                     GattCharacteristic,
                     GattValueChangedEventArgs,
                 >::new(move |_, args| {
@@ -569,22 +787,39 @@ impl RuntimeLink {
                         }
                     }
                     Ok(())
-                })))?;
-                link.handlers.push((ch.clone(), token));
-                let status = runtime_wait_with(
-                    win(ch.WriteClientCharacteristicConfigurationDescriptorAsync(Cccd::Notify))?,
-                    Duration::from_secs(10),
-                    active,
-                )?;
-                if status != GattCommunicationStatus::Success {
-                    return Err("ble_runtime_subscribe_failed".into());
-                }
+                })),
+            )?;
+            link.handlers.push((ch.clone(), token));
+            let result = runtime_wait_with(
+                label,
+                win_at(
+                    label,
+                    ch.WriteClientCharacteristicConfigurationDescriptorWithResultAsync(
+                        Cccd::Notify,
+                    ),
+                )?,
+                timeout,
+                active,
+            )?;
+            let status = win_at(label, result.Status())?;
+            if status != GattCommunicationStatus::Success {
+                return Err(gatt_failure(
+                    label,
+                    status,
+                    result.ProtocolError().ok().and_then(|e| e.Value().ok()),
+                ));
             }
+            step(milestone);
         }
         let queue = notifications.clone();
-        link.device_status_token = Some(win(link.owner.device.ConnectionStatusChanged(
-            &TypedEventHandler::<BluetoothLEDevice, windows::core::IInspectable>::new(
-                move |device, _| {
+        link.device_status_token = Some(win_at(
+            "runtime_connection_handler",
+            link.owner
+                .device
+                .ConnectionStatusChanged(&TypedEventHandler::<
+                    BluetoothLEDevice,
+                    windows::core::IInspectable,
+                >::new(move |device, _| {
                     if device.as_ref().is_none_or(|d| {
                         d.ConnectionStatus().map_or(true, |s| {
                             s != windows::Devices::Bluetooth::BluetoothConnectionStatus::Connected
@@ -593,16 +828,28 @@ impl RuntimeLink {
                         queue.fail();
                     }
                     Ok(())
-                },
-            ),
-        ))?);
+                })),
+        )?);
         let queue = notifications.clone();
-        link.session_status_token=Some(win(link.owner.session.as_ref().ok_or("ble_session_missing")?.SessionStatusChanged(&TypedEventHandler::<GattSession,windows::Devices::Bluetooth::GenericAttributeProfile::GattSessionStatusChangedEventArgs>::new(move |_,args|{
+        link.session_status_token=Some(win_at("runtime_session_handler", session.SessionStatusChanged(&TypedEventHandler::<GattSession,windows::Devices::Bluetooth::GenericAttributeProfile::GattSessionStatusChangedEventArgs>::new(move |_,args|{
             if args.as_ref().is_none_or(|a|a.Status().map_or(true,|s|s!=GattSessionStatus::Active)){queue.fail();}Ok(())
         })))?);
-        if link.write.is_none() || link.handlers.len() != 2 {
-            return Err("ble_runtime_service_incomplete".into());
+        while win_at("runtime_session_status", session.SessionStatus())?
+            != GattSessionStatus::Active
+        {
+            if !active() {
+                return Err("ble_runtime_session_inactive".into());
+            }
+            thread::sleep(Duration::from_millis(20));
         }
+        if win_at(
+            "runtime_device_status",
+            link.owner.device.ConnectionStatus(),
+        )? != windows::Devices::Bluetooth::BluetoothConnectionStatus::Connected
+        {
+            return Err("ble_runtime_device_disconnected".into());
+        }
+        step(RuntimeStep::SessionActive);
         Ok(link)
     }
     pub fn payload(&self) -> Result<usize, String> {
@@ -651,6 +898,7 @@ impl Drop for RuntimeLink {
         for (ch, token) in self.handlers.drain(..) {
             let _ = ch.RemoveValueChanged(token);
         }
+        self.write = None;
         // Closing service/session/device tears down CCCDs without blocking shutdown on an ATT write.
     }
 }

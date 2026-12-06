@@ -129,6 +129,14 @@ struct DeviceError {
 }
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct BleProgress {
+    stage: transport::RuntimeStep,
+    attempts: u32,
+    elapsed_ms: u128,
+    last_error: Option<String>,
+}
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Wizard {
     id: String,
     revision: u64,
@@ -137,6 +145,7 @@ struct Wizard {
     targets: Vec<ble::Target>,
     networks: Vec<Value>,
     ble_runtime: bool,
+    ble_progress: Option<BleProgress>,
     transport: Transport,
     error: Option<DeviceError>,
     needs_physical_reset: bool,
@@ -335,13 +344,20 @@ impl Engine {
                 let _ = self.store.save(next);
             }
         }
-        if let Ok(mut h) = self.host.lock() {
-            if let Some(c) = &self.candidate {
-                h.records.remove(&c.device);
+        let history = self.host.lock().ok().and_then(|mut h| {
+            let c = self.candidate.as_ref()?;
+            h.records.remove(&c.device);
+            h.evidence.remove(&c.device);
+            if let Some(worker) = &h.ble_discovery_worker {
+                worker.unpark();
             }
-            if let Some(c) = &self.candidate {
-                h.evidence.remove(&c.device);
-            }
+            h.ble_pairing
+                .as_ref()
+                .filter(|p| p.device == c.device)
+                .map(|p| p.history())
+        });
+        if let Some(history) = history {
+            self.pairing_log(&format!("ble_runtime_history {history}"));
         }
         self.stage(if uncertain { "requires_reset" } else { "error" });
         if let Some(w) = &mut self.wizard {
@@ -423,7 +439,27 @@ impl Engine {
                 .unwrap_or("Unavailable: worker_failed".into()),
             selected_id: self.store.data.selected.clone(),
             devices,
-            wizard: self.wizard.clone(),
+            wizard: self.wizard.clone().map(|mut wizard| {
+                if matches!(wizard.stage.as_str(), "waiting_runtime" | "requires_reset") {
+                    if let Some(p) = h.as_ref().and_then(|h| h.ble_pairing.as_ref()).filter(|p| {
+                        self.candidate
+                            .as_ref()
+                            .is_some_and(|c| c.device == p.device)
+                    }) {
+                        wizard.ble_progress = Some(BleProgress {
+                            stage: p.reached,
+                            attempts: p.attempts,
+                            elapsed_ms: p
+                                .began
+                                .elapsed()
+                                .as_millis()
+                                .min(transport::BLE_PAIRING_WINDOW.as_millis()),
+                            last_error: p.last_error.clone(),
+                        });
+                    }
+                }
+                wizard
+            }),
             error: self
                 .store_error
                 .clone()
@@ -522,6 +558,7 @@ impl Engine {
                     targets: Vec::new(),
                     networks: Vec::new(),
                     ble_runtime: false,
+                    ble_progress: None,
                     transport: Transport::Wifi,
                     error: None,
                     needs_physical_reset: false,
@@ -661,6 +698,18 @@ impl Engine {
                 // End setup before scanning runtime; existing peers continue in their own workers.
                 self.link = None;
                 self.stage("waiting_runtime");
+                let device = self
+                    .candidate
+                    .as_ref()
+                    .ok_or("missing_candidate")?
+                    .device
+                    .clone();
+                let mut host = self.host.lock().map_err(|_| "host_lock")?;
+                host.evidence.remove(&device);
+                host.ble_pairing = Some(transport::RuntimePairing::new(device));
+                if let Some(worker) = &host.ble_discovery_worker {
+                    worker.unpark();
+                }
             }
             "scan_wifi" if current == "wifi" => {
                 let networks = self.scan_wifi()?;
@@ -838,7 +887,9 @@ impl Engine {
                     && a.args["confirmed"] == true =>
             {
                 let mut next = self.store.data.clone();
-                next.candidates.clear();
+                if let Some(c) = &self.candidate {
+                    next.candidates.remove(&c.device);
+                }
                 self.store.save(next)?;
                 self.link = None;
                 self.candidate = None;
@@ -1017,8 +1068,11 @@ impl Engine {
         next.candidates.insert(c.device.clone(), c.clone());
         self.store.save(next)?;
         self.finalized = true;
-        if self.setup("FINALIZE", args).is_err() {
-            self.pairing_log("finalize_reply_unconfirmed; awaiting signed transport proof");
+        match self.setup("FINALIZE", args) {
+            Ok(reply) if reply["result"] == "FINALIZED" => {
+                self.pairing_log("finalize_reply_confirmed; awaiting signed transport proof")
+            }
+            _ => self.pairing_log("finalize_reply_unconfirmed; awaiting signed transport proof"),
         }
         Ok(())
     }
@@ -1042,20 +1096,38 @@ impl Engine {
         }
         if matches!(stage.as_str(), "waiting_wifi_only" | "waiting_runtime") {
             let c = self.candidate.as_ref().ok_or("missing_candidate")?;
-            let proven = self
-                .host
-                .lock()
-                .map_err(|_| "host_lock")?
-                .evidence
-                .get(&c.device)
-                .is_some_and(|p| {
-                    p.pair_id == c.pair_id
-                        && p.phase == "FINALIZED"
-                        && p.transport == c.transport
-                        && completion_nonces(c.transport, self.finalize_nonces.as_ref(), p)
-                        && p.runtime_ready
-                        && p.seen.elapsed() < Duration::from_secs(2)
+            let (checks, elapsed) = {
+                let h = self.host.lock().map_err(|_| "host_lock")?;
+                let checks = h.evidence.get(&c.device).map(|p| {
+                    (
+                        p.pair_id == c.pair_id && p.transport == c.transport,
+                        p.phase == "FINALIZED",
+                        p.runtime_ready
+                            && (c.transport == Transport::Wifi
+                                || h.ble_pairing.as_ref().is_some_and(|d| {
+                                    d.device == c.device && d.active_generation(p.ble_generation)
+                                })),
+                        completion_nonces(c.transport, self.finalize_nonces.as_ref(), p),
+                        p.seen.elapsed() < Duration::from_secs(2),
+                    )
                 });
+                let elapsed = if c.transport == Transport::Ble {
+                    h.ble_pairing
+                        .as_ref()
+                        .filter(|p| p.device == c.device)
+                        .map_or_else(|| self.stage_at.elapsed(), |p| p.began.elapsed())
+                } else {
+                    self.stage_at.elapsed()
+                };
+                (checks, elapsed)
+            };
+            let window = if c.transport == Transport::Ble {
+                transport::BLE_PAIRING_WINDOW
+            } else {
+                Duration::from_secs(15)
+            };
+            let proven = checks == Some((true, true, true, true, true))
+                && (c.transport == Transport::Wifi || elapsed < window);
             if proven {
                 let mut r = c.clone();
                 r.state = PairState::Paired;
@@ -1066,8 +1138,16 @@ impl Engine {
                 }
                 next.pairs.insert(r.device.clone(), r.clone());
                 self.store.save(next)?;
-                {
+                let history = {
                     let mut h = self.host.lock().map_err(|_| "host_lock")?;
+                    let history = if r.transport == Transport::Ble {
+                        if let Some(worker) = &h.ble_discovery_worker {
+                            worker.unpark();
+                        }
+                        h.ble_pairing.take().map(|p| p.history())
+                    } else {
+                        None
+                    };
                     h.records.insert(r.device.clone(), r);
                     if h.runtime.selected != self.store.data.selected {
                         h.runtime.selected = self.store.data.selected.clone();
@@ -1076,35 +1156,49 @@ impl Engine {
                         h.sessions.clear();
                         runtime::close_bridge(&h.bridge);
                     }
+                    history
+                };
+                if let Some(history) = history {
+                    self.pairing_log(&format!("ble_runtime_history {history}"));
                 }
                 self.candidate = None;
                 self.link = None;
                 self.stage("done");
                 return Ok(());
             }
-            if self.stage_at.elapsed()
-                > Duration::from_secs(if c.transport == Transport::Ble {
-                    60
-                } else {
-                    15
-                })
-            {
-                let status = self.host.lock().ok().and_then(|h| {
-                    h.evidence.get(&c.device).map(|p| {
-                        (
-                            p.pair_id == c.pair_id,
-                            p.phase == "FINALIZED",
-                            p.runtime_ready,
-                            self.finalize_nonces
+            if elapsed >= window {
+                if c.transport == Transport::Ble {
+                    let reason = self
+                        .host
+                        .lock()
+                        .ok()
+                        .and_then(|h| {
+                            h.ble_pairing
                                 .as_ref()
-                                .is_some_and(|(dn, hn)| *dn == p.dn && *hn == p.hn),
-                            p.seen.elapsed() < Duration::from_secs(2),
-                        )
-                    })
-                });
-                self.pairing_log(&format!(
-                    "wifi_only_timeout evidence(pair,finalized,wifi_only,session,fresh)={status:?}"
-                ));
+                                .filter(|p| p.device == c.device)
+                                .map(|p| {
+                                    p.timeout(
+                                        checks.is_some_and(|s| s.3),
+                                        checks.is_some_and(|s| s.4),
+                                    )
+                                })
+                        })
+                        .unwrap_or("ble_runtime_discovery_timeout");
+                    self.pairing_log(&format!(
+                        "{reason} evidence(pair_transport,finalized,runtime_ready,session_proof,fresh)={checks:?}"
+                    ));
+                    self.pending_error = Some(DeviceError {
+                        code: "E06".into(),
+                        stage: "waiting_runtime".into(),
+                        reason: reason.into(),
+                        retry_action: "physical_reset".into(),
+                        needs_physical_reset: true,
+                    });
+                } else {
+                    self.pairing_log(&format!(
+                        "wifi_only_timeout evidence(pair,finalized,wifi_only,session,fresh)={checks:?}"
+                    ));
+                }
                 return Err("commit_uncertain_reset_required".into());
             }
             return Ok(());
@@ -1331,6 +1425,7 @@ mod tests {
                     targets: Vec::new(),
                     networks: Vec::new(),
                     ble_runtime: false,
+                    ble_progress: None,
                     transport: Transport::Wifi,
                     error: None,
                     needs_physical_reset: false,
@@ -1352,6 +1447,7 @@ mod tests {
             hn: "22".repeat(8),
             phase: "FINALIZED".into(),
             runtime_ready: true,
+            ble_generation: None,
             transport: Transport::Wifi,
             final_proof: None,
             seen: Instant::now(),
@@ -1359,7 +1455,7 @@ mod tests {
     }
     #[test]
     fn ble_completion_requires_transaction_role_original_finalization_and_fresh_new_session() {
-        for failure in 0..8 {
+        for failure in 0..11 {
             let mut f = fixture();
             let e = &mut f.engine;
             e.candidate.as_mut().unwrap().transport = Transport::Ble;
@@ -1369,6 +1465,14 @@ mod tests {
             p.final_proof = e.finalize_nonces.clone();
             p.dn = "33".repeat(8);
             p.hn = "44".repeat(8);
+            p.ble_generation = Some(1);
+            let mut pairing = transport::RuntimePairing::new("AABBCCDDEEFF".into());
+            pairing.generation = 1;
+            pairing.link_alive = Some(Arc::new(AtomicBool::new(failure != 9)));
+            if failure == 10 {
+                pairing.began -= transport::BLE_PAIRING_WINDOW;
+            }
+            e.host.lock().unwrap().ble_pairing = Some(pairing);
             match failure {
                 1 => p.transport = Transport::Wifi,
                 2 => p.pair_id = "99".repeat(16),
@@ -1377,6 +1481,7 @@ mod tests {
                 5 => p.phase = "PAIRED".into(),
                 6 => p.runtime_ready = false,
                 7 => p.seen = Instant::now() - Duration::from_secs(3),
+                8 => p.ble_generation = Some(0),
                 _ => {}
             }
             e.host
@@ -1384,7 +1489,17 @@ mod tests {
                 .unwrap()
                 .evidence
                 .insert("AABBCCDDEEFF".into(), p);
-            e.tick().unwrap();
+            let result = e.tick();
+            if failure == 10 {
+                assert_eq!(
+                    result.as_ref().err().map(String::as_str),
+                    Some("commit_uncertain_reset_required")
+                );
+                e.fail(result.unwrap_err().as_str());
+                assert_eq!(e.wizard.as_ref().unwrap().stage, "requires_reset");
+                continue;
+            }
+            result.unwrap();
             assert_eq!(
                 e.wizard.as_ref().unwrap().stage.as_str(),
                 if failure == 0 {

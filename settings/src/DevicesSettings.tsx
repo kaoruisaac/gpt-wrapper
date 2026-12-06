@@ -7,7 +7,8 @@ type Target = { id: string; name: string };
 type Network = { ssidHex: string; name: string; channel: number; auth: number; supported: boolean };
 type Device = { transport: "wifi" | "ble"; gatt?: string; id: string; name: string; ssid: string; pair: string; selected: boolean; link: string; hostAuth: boolean; error?: string };
 type DeviceError = { code: string; stage: string; reason: string; retryAction: string; needsPhysicalReset: boolean };
-type Wizard = { bleRuntime: boolean; transport: "wifi" | "ble"; id: string; revision: number; targetId?: string; stage: Stage; targets: Target[]; networks: Network[]; error?: DeviceError; needsPhysicalReset: boolean };
+type BleProgress = { stage: string; attempts: number; elapsedMs: number; lastError?: string };
+type Wizard = { bleProgress?: BleProgress; bleRuntime: boolean; transport: "wifi" | "ble"; id: string; revision: number; targetId?: string; stage: Stage; targets: Target[]; networks: Network[]; error?: DeviceError; needsPhysicalReset: boolean };
 type Snapshot = { revision: number; receiver: string; audio: string; selectedId?: string; devices: Device[]; wizard?: Wizard; error?: string };
 type Confirm = { title: string; description: string; confirmLabel: string; danger?: boolean; action: () => void };
 
@@ -20,9 +21,27 @@ const stages: Record<Stage, string> = {
   waiting_wifi_only: "確認 BLE 已關閉", done: "ESP32 配對完成", canceling: "安全取消配對中",
   canceled: "已取消", error: "配對未完成", requires_reset: "需要實體重置裝置",
 };
+const bleRuntimeSteps: Record<string, string> = {
+  awaiting_scan: "等待搜尋正式 BLE 服務", scanning: "搜尋正式 BLE 廣播",
+  advertisement: "找到正式 BLE 廣播", connecting: "建立 BLE 連線",
+  service: "找到正式 GATT 服務", characteristics: "確認控制與音訊特徵",
+  control_subscribed: "已訂閱控制通知", audio_subscribed: "已訂閱音訊通知",
+  session_active: "GATT 工作階段已啟用", control_frame: "收到已驗證的控制封包",
+  authenticated: "Host 身分已驗證", version: "已驗證通訊協議版本",
+  final_proof: "收到 FINALIZE 簽章證明", idle_state: "收到有效的閒置心跳",
+};
+const bleRuntimeErrors: Record<string, string> = {
+  ble_runtime_discovery_timeout: "找不到裝置的正式 BLE 廣播",
+  ble_runtime_gatt_failed: "無法啟用 GATT 服務或完成通知訂閱",
+  ble_runtime_auth_timeout: "正式 BLE 連線未完成 Host 或協議驗證",
+  ble_runtime_final_proof_timeout: "未收到符合本次交易的 FINALIZE 簽章證明",
+  ble_runtime_idle_state_timeout: "缺少新鮮的閒置心跳",
+  ble_runtime_completion_timeout: "正式連線未滿足配對完成條件",
+};
 function errorText(reason?: string | DeviceError) {
   if (!reason) return "";
   if (typeof reason === "string") return reason;
+  if (bleRuntimeErrors[reason.reason]) return bleRuntimeErrors[reason.reason] + "（" + reason.reason + "）。";
   if (reason.code === "E09") return "E09：找不到電腦，可重新搜尋。";
   if (reason.code === "E08") return "E08：Wi-Fi 連線失敗（" + reason.stage + " / " + reason.reason + "），請確認網路及密碼。";
   if (reason.code === "E12") return "E12：Host 驗證失敗（" + reason.stage + " / " + reason.reason + "）。";
@@ -306,12 +325,18 @@ export default function DevicesSettings() {
             </Show>
             <Show when={["connecting", "discovering", "authenticating", "preparing", "committing", "waiting_wifi_only", "waiting_runtime", "error", "requires_reset", "canceling"].includes(wizard()?.stage ?? "")}>
               <p class="devices-sub">連線方式、Host 身分驗證與金鑰提交由實際裝置回報；雙端確認前不會宣告配對成功。</p>
+              <Show when={wizard()?.bleProgress}>{progress => (
+                <div class="devices-callout" classList={{ warning: wizard()?.needsPhysicalReset }}>
+                  <div>{bleRuntimeSteps[progress().stage] ?? progress().stage} · 已嘗試 {progress().attempts} 次 · {Math.floor(progress().elapsedMs / 1000)} 秒</div>
+                  <Show when={progress().lastError}>{reason => <div>最近一次問題：{reason()}</div>}</Show>
+                </div>
+              )}</Show>
               <div class="devices-progress"><For each={[wizard()?.transport === "ble" ? "BLE Runtime" : "Wi-Fi Connecting", "Host Discovery", "Authentication", "COMMIT"]}>{(label, index) => {
                 const state = () => progressState(wizard()!.stage, index(), wizard()?.error);
                 return <div class="devices-progress-item" classList={{ done: state() === "done", running: state() === "running", failed: state() === "failed" }}><span class="devices-progress-number">{state() === "done" ? "✓" : state() === "failed" ? "!" : index() + 1}</span><b>{label}</b><span class="devices-progress-state">{state() === "done" ? "完成" : state() === "running" ? "進行中" : state() === "failed" ? "錯誤" : "等待中"}</span></div>;
               }}</For></div>
               <Show when={wizard()?.stage === "error" && !wizard()?.needsPhysicalReset}><button class="devices-btn primary" disabled={busy()} onClick={() => void act(wizard()?.error?.code === "E07" ? "identify" : "retry")}>{retryText()}</button></Show>
-              <Show when={wizard()?.needsPhysicalReset}><div class="devices-callout warning">請同按 ESP32 的 PTT 與 Submit 5 秒完成重置；未完成配對不會授權音訊或控制。</div><button class="devices-btn primary" disabled={busy()} onClick={() => void act("reset_done", { confirmed: true })}>已完成實體重置，重新新增</button></Show>
+              <Show when={wizard()?.needsPhysicalReset}><div class="devices-callout warning">請同按 ESP32 的 PTT 與 Submit 5 秒。確認裝置重置後按下方按鈕，忘記這筆未完成的配對並重新新增。</div><button class="devices-btn primary" disabled={busy()} onClick={() => void act("reset_done", { confirmed: true })}>已完成實體重置，重新新增</button></Show>
             </Show>
             <Show when={wizard()?.stage === "done"}>
               <div class="devices-success"><div class="devices-success-symbol">✓</div><h3>ESP32 配對完成</h3><p class="devices-sub">雙端 COMMIT、正式連線與 Host 證據已確認，現在可選擇是否啟用。</p></div>

@@ -19,9 +19,13 @@ exception to the implementation plan's general lock-revocation rule.
 ## Runtime service and stack
 
 Arduino ESP32 **3.3.12** on **XIAO ESP32S3** ships **NimBLE** (generic ESP32 uses a
-different stack). Runtime uses that core's BLE library and native NimBLE notify
-API, not a second controller/host. The existing WiFiProv Security-1 service is
-stopped and its manager deinitialized before creating the runtime service. No
+different stack). Runtime uses the native NimBLE APIs bundled with that core
+for host lifecycle, GATT and advertising. The user approved this API choice on
+2026-12-06 so the firmware can bound the host sync wait and clean up partial
+initialization. Setup and runtime share one controller and host. After the
+desktop reads FINALIZE and closes setup, firmware stops WiFiProv Security-1 and
+waits for Arduino's provisioning-end event, which follows manager deinit. A
+lost setup reply can still recover through the signed runtime proof. No
 controller memory is released, so explicit light-sleep wake can rebuild runtime.
 Services have separate UUIDs and must be rediscovered after the transition;
 Windows explicitly requests uncached service discovery. A cached provisioning
@@ -34,11 +38,13 @@ service or connected peripheral is never sufficient runtime evidence.
 | `9f7a1002-6d36-4b9a-a3e0-38a02a72b901` | Device → host, control notification |
 | `9f7a1003-6d36-4b9a-a3e0-38a02a72b901` | Device → host, encrypted audio notification |
 
-Advertisement `GPTW_BLE_<device suffix>` is only a candidate filter for locally
-known BLE records. Neither advertisement, OS peripheral identifier, address,
-connection nor CCCD subscription authenticates a device. Runtime scan/discovery
-and setup operations serialize; established runtime peers retain their workers.
-Reconnect uses bounded 5–30 s backoff, cancellation and fresh session nonces.
+Runtime discovery matches the service UUID from the advertisement and the full
+`GPTW_BLE_<device suffix>` from the scan response against known BLE records.
+The signed runtime exchange authenticates the device and pair. Runtime
+scan/discovery and setup operations serialize. Established runtime peers
+retain their workers, with 5–30 s reconnect backoff. An active enrollment
+has priority, shorter retries within its 60-second deadline, and a new
+connection and session for each retry.
 Windows owns and removes ValueChanged / device / GattSession status handlers.
 macOS owns subscription streams and disconnects/unsubscribes on close. A dedicated
 writer prevents GATT write waits from blocking the notification reader. Runtime
@@ -135,8 +141,9 @@ Within the encrypted setup RPC:
 6. Desktop closes setup and reconnects/subscribes, then performs fresh P6/X1.
    The signed runtime `X1|F|device|newDeviceNonce|newHostNonce|pairId|finalDeviceNonce|finalHostNonce`
    carries the original finalization nonces. Only matching transaction, original
-   nonces, **new** runtime nonces, fresh FINALIZED evidence and ready runtime role
-   allow the desktop's atomic promotion to Paired. GATT connected alone cannot.
+   nonces, **new** runtime nonces, fresh idle STATE evidence (under two seconds),
+   and a ready FINALIZED role on the current connection allow the desktop's
+   atomic promotion to Paired. Runtime permission grants follow promotion.
 
 The BLE transition allows 60 seconds for bounded discovery/backoff; this changes
 only the pairing deadline, not runtime authorization leases. Wi-Fi retains its

@@ -22,14 +22,14 @@ void closeRuntime(){
 }
 void controlEvent(const char *action){
   if(!authenticated||!versionOK)return;
-  if(seq>=0xffffffef){revoke();return;}
-  uint32_t next=++seq;
   String a(action);
+  const bool management=record.state!=PAIRED||bleOn||(record.transport==RuntimeTransport::Ble&&!lastG);
+  if(management&&a!="STATE")return;
+  if(seq>=0xffffffef){revoke();return;}
+  const uint32_t next=++seq;
   if(a=="DOWN"){pressSeq=segmentSeq=next;comboSeq=0;suppressSend=false;}
   if(a=="COMBO_BEGIN"){comboSeq=next;suppressSend=true;}
   if(a=="COMBO_RESUME")segmentSeq=next;
-  bool management=record.state!=PAIRED||bleOn;
-  if(management&&a!="STATE")return;
   String base="X1|E|"+device+"|"+dn+"|"+hn+"|"+String(next)+"|"+a+"|"+
     String(management?0:(ptt&&(controlMode=="TALK"||controlMode=="COMBO")))+"|"+String(management?0:submit)+"|"+(management?String("IDLE"):controlMode)+"|"+
     String(management?0:pressSeq)+"|"+String(management?0:segmentSeq)+"|"+String(management?0:comboSeq)+"|"+String(management?0:suppressSend);
@@ -77,5 +77,13 @@ void controlTick(uint32_t now){
     if(now-c.at>=1200){uint32_t age=now-c.at,eventSeq=c.seq;uint8_t attempts=c.attempts;revoke();Serial.printf("[SESSION] control_ack_timeout age_ms=%lu seq=%lu attempts=%u\n",(unsigned long)age,(unsigned long)eventSeq,attempts);return;}
     if(now-c.sent>=180&&c.attempts<5){c.attempts++;c.sent=now;send(sign(c.base),hostIP,hostPort);}
   }
-  if(now-lastState>=400){lastState=now;controlEvent("STATE");}
+  if(now-lastState>=400){
+    lastState=now;
+    controlEvent("STATE");
+    static uint32_t heartbeatLogAt=0;
+    if(record.transport==RuntimeTransport::Ble&&!lastG&&(!heartbeatLogAt||now-heartbeatLogAt>=10000)){
+      heartbeatLogAt=now;
+      Serial.println("[BLE] idle_state_queued");
+    }
+  }
 }

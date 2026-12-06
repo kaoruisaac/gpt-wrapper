@@ -34,7 +34,7 @@ uint8_t readButtonMask(){
 }
 
 bool pairedPowerRuntime(){
-  return record.state==PAIRED&&!bleOn&&!fatal&&!stopAt&&!rebootAt;
+  return record.state==PAIRED&&!bleOn&&!fatal&&setupHandoff==SetupHandoff::Idle&&!rebootAt;
 }
 
 bool applyModemSleep(bool enabled,uint32_t now){
@@ -246,7 +246,7 @@ void serviceSleepPreparation(){
   pairedStaNeedsConfig=!bleMode;
   policyFailed=false;
   lastWifiRetry=millis();
-  if(bleMode){ignoreStaEvents=true;WiFi.setAutoReconnect(false);modemSleep=false;if(!startRuntimeBle())Serial.println("[POWER] BLE restart failed; will retry");}
+  if(bleMode){ignoreStaEvents=true;WiFi.setAutoReconnect(false);modemSleep=false;runtimeDue=millis();}
   else if(startPairedStation()||wifiStopped)modemSleep=false;
   if(pairedStaNeedsConfig)Serial.println("[POWER] Paired STA setup failed; will retry");
   finishSleepPreparation(suppressInput||readButtonMask());

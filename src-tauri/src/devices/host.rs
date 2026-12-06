@@ -1,3 +1,4 @@
+use super::transport::{runtime_step, RuntimePairing, RuntimeStep};
 use super::{
     audio::{Bridge, Codec},
     control::{Controls, Frame, Kind},
@@ -24,6 +25,7 @@ pub struct Evidence {
     pub hn: String,
     pub phase: String,
     pub runtime_ready: bool,
+    pub ble_generation: Option<u64>,
     pub transport: Transport,
     pub final_proof: Option<(String, String)>,
     pub seen: Instant,
@@ -40,6 +42,8 @@ pub struct HostState {
     pub wifi_error: Option<String>,
     pub ble_error: Option<String>,
     pub ble_status: HashMap<String, String>,
+    pub(super) ble_pairing: Option<RuntimePairing>,
+    pub(super) ble_discovery_worker: Option<std::thread::Thread>,
     pub bridge: Arc<Mutex<Bridge>>,
     pub runtime: Runtime,
     pub sessions: HashMap<String, (String, String)>,
@@ -594,7 +598,16 @@ fn run(
                     p.raw.desynchronized, !record_matches, p.authenticated, p.last_state.elapsed().as_millis(),
                     p.began.elapsed().as_millis(), p.seq, p.invalid_frames, p.bad_tags);
             }
-            if !keep {control.close(&p.endpoint);}
+            if !keep {
+                if let Endpoint::Ble { device, generation } = &p.endpoint {
+                    if let Ok(mut h) = shared.lock() {
+                        if let Some(d) = h.ble_pairing.as_mut().filter(|d| d.device == *device && d.generation == *generation) {
+                            d.error("ble_runtime_peer_expired");
+                        }
+                    }
+                }
+                control.close(&p.endpoint);
+            }
             keep
         });
         if expired_switch_peer {
@@ -717,6 +730,9 @@ fn run(
                             });
                         p.codec = Codec::new(&key, &p.record.device, &p.dn, &p.hn);
                     }
+                    if !p.authenticated {
+                        runtime_step(shared, &source, RuntimeStep::Authenticated);
+                    }
                     p.authenticated = true;
                     let _ = control.send_to(
                         sign(
@@ -789,6 +805,9 @@ fn run(
                     {
                         continue;
                     }
+                    if p.phase != fields[10] {
+                        runtime_step(shared, &source, RuntimeStep::Version);
+                    }
                     p.phase = fields[10].into();
                     let mut echo = fields.clone();
                     echo[1] = "R";
@@ -804,6 +823,9 @@ fn run(
                         && unhex(fields[6], 8).is_ok()
                         && unhex(fields[7], 8).is_ok() =>
                 {
+                    if p.final_proof.is_none() {
+                        runtime_step(shared, &source, RuntimeStep::FinalProof);
+                    }
                     p.final_proof = Some((fields[6].into(), fields[7].into()));
                 }
                 // Capability proof is session-bound and authenticated. It grants no
@@ -875,6 +897,9 @@ fn run(
                     // state freshness or the PTT control lease.
                     let switch_tab = frame.tab_transport();
                     if !switch_tab && frame.seq > p.seq {
+                        if p.seq == 0 && frame.idle_management() {
+                            runtime_step(shared, &source, RuntimeStep::IdleState);
+                        }
                         p.seq = frame.seq;
                         p.last_state = Instant::now();
                         if frame.mode == "RESETTING" {
@@ -1194,7 +1219,10 @@ fn run(
         }
         let mut evidence = HashMap::new();
         for (id, p) in &mut peers {
-            if !p.authenticated || p.phase.is_empty() {
+            if !p.authenticated
+                || p.phase.is_empty()
+                || (p.record.transport == Transport::Ble && p.seq == 0)
+            {
                 continue;
             }
             evidence.insert(
@@ -1205,11 +1233,24 @@ fn run(
                     hn: p.hn.clone(),
                     phase: p.phase.clone(),
                     runtime_ready: p.runtime_ready,
+                    ble_generation: match p.endpoint {
+                        Endpoint::Ble { generation, .. } => Some(generation),
+                        Endpoint::Wifi(_) => None,
+                    },
                     transport: p.record.transport,
                     final_proof: p.final_proof.clone(),
                     seen: p.last_state,
                 },
             );
+            // BLE enrollment needs acknowledgements and state freshness only.
+            // The first runtime grant follows durable desktop promotion.
+            if p.record.transport == Transport::Ble
+                && records
+                    .get(id)
+                    .is_some_and(|r| r.state != PairState::Paired)
+            {
+                continue;
+            }
             if p.last_g.elapsed() >= Duration::from_millis(400) {
                 p.hseq += 1;
                 p.last_g = Instant::now();
