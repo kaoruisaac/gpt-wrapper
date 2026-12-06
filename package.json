@@ -9,6 +9,9 @@
     "tab-bar:build": "vite build --config vite.tab-bar.config.mts",
     "settings:build": "vite build --config vite.settings.config.mts",
     "frontend:build": "npm run tab-bar:build && npm run settings:build",
+    "esp32:build": "node scripts/esp32.cjs build",
+    "esp32:upload": "node scripts/esp32.cjs upload",
+    "esp32:monitor": "node scripts/esp32.cjs monitor",
     "tauri": "tauri"
   },
   "keywords": [],

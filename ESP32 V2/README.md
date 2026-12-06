@@ -39,7 +39,43 @@ one final manual acceptance below; a successful build is not hardware acceptance
 
 ### Build and upload 0.9.0
 
-Use Arduino ESP32 **3.3.12**, with no extra BLE library installation:
+From the repository root on Windows or macOS:
+
+```sh
+npm run esp32:build
+npm run esp32:upload
+# Or specify a verified USB port explicitly:
+npm run esp32:upload -- --port COM5
+npm run esp32:upload -- --port /dev/cu.usbmodem12301
+```
+
+Build outputs are stored in `.agent_temp/esp32-build`. Upload selects a USB serial
+port interactively (even if only one is detected), or uses the explicitly supplied
+port, then recompiles and checks that the selected port is still present before
+flashing. Confirm the physical XIAO ESP32S3 Sense and port before selecting it or
+passing `--port`; USB discovery alone does not prove board identity. Enter `q` to
+cancel selection. No erase-all or pairing reset is requested.
+
+The script checks Arduino ESP32 Core **3.3.12**. It uses `ARDUINO_CLI_PATH` if set,
+otherwise searches PATH and standard Windows/macOS Arduino IDE installations.
+Install the CLI and required core yourself if missing; no automatic installation
+or upgrade is performed. Upload requires explicit approval for agent-driven use.
+
+To monitor live firmware Serial logs without compiling or uploading:
+
+```sh
+npm run esp32:monitor
+npm run esp32:monitor -- --port COM5
+npm run esp32:monitor -- --port /dev/cu.usbmodem12301
+```
+
+Monitor uses the same CLI discovery and USB port selection, with 115200 baud and
+line timestamps. Press Ctrl+C to stop and release the serial port before uploading
+or opening another serial monitor. It does not check the compiler core version,
+compile, upload or explicitly reset the board. USB CDC may disconnect during light
+sleep; wake/reconnect the device and rerun the command if needed.
+
+For direct CLI usage, use Arduino ESP32 **3.3.12**, with no extra BLE library installation:
 
 ```powershell
 $arduino = 'C:\Program Files\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe'
