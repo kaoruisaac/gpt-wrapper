@@ -14,13 +14,13 @@ use std::{
     net::{SocketAddr, UdpSocket},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, SyncSender},
-        Arc, Mutex,
+        mpsc::{self, Receiver},
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
 };
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub enum Endpoint {
     Wifi(SocketAddr),
     Ble { device: String, generation: u64 },
@@ -183,9 +183,135 @@ pub(super) fn runtime_step(shared: &Mutex<HostState>, endpoint: &Endpoint, step:
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Traffic {
+    Reliable,
+    Deadline,
+    Snapshot,
+    Audio,
+}
+
+impl Traffic {
+    pub(super) fn of(packet: &[u8]) -> Self {
+        let mut fields = packet.split(|&byte| byte == b'|');
+        if fields.next() != Some(b"X1") {
+            return Self::Reliable;
+        }
+        match fields.next() {
+            Some(b"A" | b"G" | b"K") => Self::Deadline,
+            Some(b"E") => match fields.nth(4) {
+                Some(b"STATE" | b"RESET" | b"UP" | b"COMBO_END") => Self::Deadline,
+                Some(action) if action.starts_with(b"BUTTON_SAMPLE:") => Self::Snapshot,
+                _ => Self::Reliable,
+            },
+            _ => Self::Reliable,
+        }
+    }
+}
+
+const QUEUE_AGE: Duration = Duration::from_millis(400);
+const FRAGMENT_AGE: Duration = Duration::from_millis(200);
+struct OutboundPacket {
+    bytes: Vec<u8>,
+    at: Instant,
+    traffic: Traffic,
+    terminal: bool,
+}
+
+struct OutboundQueue {
+    required: VecDeque<OutboundPacket>,
+    urgent: VecDeque<OutboundPacket>,
+    urgent_run: u8,
+    high: usize,
+    oldest: Duration,
+}
+
+impl Default for OutboundQueue {
+    fn default() -> Self {
+        Self {
+            required: VecDeque::new(),
+            urgent: VecDeque::new(),
+            urgent_run: 0,
+            high: 0,
+            oldest: Duration::ZERO,
+        }
+    }
+}
+
+impl OutboundQueue {
+    fn push(&mut self, p: &[u8], at: Instant, capacity: usize) -> Result<(), &'static str> {
+        let traffic = Traffic::of(p);
+        let lane = if traffic == Traffic::Deadline {
+            &mut self.urgent
+        } else {
+            &mut self.required
+        };
+        if lane.iter().any(|queued| queued.bytes == p) {
+            return Ok(());
+        }
+        if lane.len() == capacity {
+            return Err("ble_control_tx_overflow");
+        }
+        lane.push_back(OutboundPacket {
+            bytes: p.into(),
+            at,
+            traffic,
+            terminal: false,
+        });
+        self.high = self.high.max(self.required.len() + self.urgent.len());
+        Ok(())
+    }
+
+    fn retire(&mut self, packet: &[u8], now: Instant) {
+        self.required.clear();
+        self.urgent.clear();
+        self.urgent.push_front(OutboundPacket {
+            bytes: packet.into(),
+            at: now,
+            traffic: Traffic::Deadline,
+            terminal: true,
+        });
+    }
+
+    fn pop(&mut self, now: Instant) -> Result<Option<OutboundPacket>, &'static str> {
+        if [&self.required, &self.urgent].into_iter().any(|lane| {
+            lane.front()
+                .is_some_and(|p| now.saturating_duration_since(p.at) >= QUEUE_AGE)
+        }) {
+            return Err("ble_control_queue_deadline");
+        }
+        let next = if !self.urgent.is_empty() && (self.required.is_empty() || self.urgent_run < 3) {
+            self.urgent_run = self.urgent_run.saturating_add(1);
+            self.urgent.pop_front()
+        } else {
+            self.urgent_run = 0;
+            self.required.pop_front()
+        };
+        if let Some(p) = &next {
+            self.oldest = self.oldest.max(now.saturating_duration_since(p.at));
+        }
+        Ok(next)
+    }
+}
+
+type Outbound = Arc<(Mutex<OutboundQueue>, Condvar)>;
+type GrantSends = Arc<Mutex<VecDeque<(u32, Instant)>>>;
+
+fn grant_sequence(packet: &[u8]) -> Option<u32> {
+    if !packet.starts_with(b"X1|G|") {
+        return None;
+    }
+    std::str::from_utf8(packet.split(|&b| b == b'|').nth(5)?)
+        .ok()?
+        .parse()
+        .ok()
+}
+
 struct Route {
     generation: u64,
-    send: SyncSender<Vec<u8>>,
+    send: Outbound,
+    failure: Arc<Mutex<Option<String>>>,
+    grants: GrantSends,
     alive: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
 }
@@ -195,6 +321,29 @@ struct Packet {
     bytes: Vec<u8>,
     at: Instant,
 }
+#[derive(Clone, Default)]
+struct SnapshotInbox(Arc<Mutex<HashMap<Endpoint, Packet>>>);
+
+impl SnapshotInbox {
+    fn push(&self, packet: Packet) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|mut q| q.insert(packet.endpoint.clone(), packet).is_some())
+    }
+
+    fn pop(&self) -> Option<Packet> {
+        let mut q = self.0.lock().ok()?;
+        let first = q.values().min_by_key(|p| p.at)?.endpoint.clone();
+        q.remove(&first)
+    }
+
+    fn clear(&self, endpoint: &Endpoint) {
+        if let Ok(mut q) = self.0.lock() {
+            q.remove(endpoint);
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct AudioInbox(Arc<Mutex<VecDeque<Packet>>>);
 impl AudioInbox {
@@ -214,6 +363,7 @@ pub struct Mux {
     control: Option<UdpSocket>,
     audio: Option<UdpSocket>,
     incoming: Receiver<Packet>,
+    incoming_snapshots: SnapshotInbox,
     incoming_audio: AudioInbox,
     routes: Routes,
     wake: Arc<AtomicBool>,
@@ -232,6 +382,8 @@ impl Mux {
                 .map(ToString::to_string);
         }
         let (tx, incoming) = mpsc::sync_channel(128);
+        let incoming_snapshots = SnapshotInbox::default();
+        let snapshots = incoming_snapshots.clone();
         let incoming_audio = AudioInbox::default();
         let atx = incoming_audio.clone();
         let routes = Arc::new(Mutex::new(HashMap::<String, Route>::new()));
@@ -416,14 +568,19 @@ impl Mux {
                                 }
                             }
                             let pairing_deadline = candidate.map(|(_, deadline)| *deadline);
-                            let (send, receive) = mpsc::sync_channel::<Vec<u8>>(64);
+                            let receive = Outbound::default();
+                            let grants = GrantSends::default();
+                            let writer_failure = Arc::new(Mutex::new(None::<String>));
+                            let snapshots = snapshots.clone();
                             let ready = Arc::new(AtomicBool::new(false));
                             if let Ok(mut m) = all_routes.lock() {
                                 m.insert(
                                     r.device.clone(),
                                     Route {
                                         generation,
-                                        send,
+                                        send: receive.clone(),
+                                        failure: writer_failure.clone(),
+                                        grants: grants.clone(),
                                         alive: alive.clone(),
                                         ready: ready.clone(),
                                     },
@@ -492,7 +649,12 @@ impl Mux {
                                         drop(guard);
                                         result?
                                     };
-                                    let payload = link.payload()?.clamp(20, 512);
+                                    let payload = link.payload()?.min(512);
+                                    if payload < 20 {
+                                        return Err(format!(
+                                            "ble_att_payload_bounds size={payload}"
+                                        ));
+                                    }
                                     let writer = link.writer()?;
                                     ready.store(true, Ordering::SeqCst);
                                     if let Ok(mut h) = shared.lock() {
@@ -506,31 +668,62 @@ impl Mux {
                                     let writer_stop = stop.clone();
                                     let writer_lifetime = lifetime.clone();
                                     let writer_record = r.clone();
-                                    let writer_failure = Arc::new(Mutex::new(None::<String>));
                                     let failure = writer_failure.clone();
                                     let writer_thread = thread::spawn(move || {
                                         let result = (|| -> Result<(), String> {
                                             let _apartment = ble::Apartment::enter()?;
                                             let mut id = 0u32;
+                                            let mut stats_at = Instant::now();
+                                            let mut sent = [0u32; 4];
+                                            let mut fragments = 0u32;
+                                            let mut send_max = Duration::ZERO;
                                             while !writer_stop.load(Ordering::SeqCst)
                                                 && writer_lifetime.load(Ordering::SeqCst)
                                                 && writer_alive.load(Ordering::SeqCst)
                                             {
-                                                let p = match receive
-                                                    .recv_timeout(Duration::from_millis(100))
-                                                {
-                                                    Ok(p) => p,
-                                                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                                                        continue
+                                                let p = {
+                                                    let q = receive
+                                                        .0
+                                                        .lock()
+                                                        .map_err(|_| "ble_queue_lock")?;
+                                                    let (mut q, _) = receive
+                                                        .1
+                                                        .wait_timeout_while(
+                                                            q,
+                                                            Duration::from_millis(100),
+                                                            |q| {
+                                                                q.required.is_empty()
+                                                                    && q.urgent.is_empty()
+                                                            },
+                                                        )
+                                                        .map_err(|_| "ble_queue_lock")?;
+                                                    if stats_at.elapsed() >= Duration::from_secs(10)
+                                                    {
+                                                        eprintln!("[esp32-ble] tx_stats generation={generation} elapsed_ms={} tx={sent:?} fragments={fragments} depth={} high={} oldest_ms={} send_max_ms={} att_payload={}",
+                                                            stats_at.elapsed().as_millis(), q.required.len() + q.urgent.len(),
+                                                            q.high, q.oldest.as_millis(), send_max.as_millis(), writer.payload()?);
+                                                        stats_at = Instant::now();
+                                                        sent = [0; 4];
+                                                        fragments = 0;
+                                                        q.high = q.required.len() + q.urgent.len();
+                                                        q.oldest = Duration::ZERO;
+                                                        send_max = Duration::ZERO;
                                                     }
-                                                    Err(_) => break,
+                                                    q.pop(Instant::now())?
                                                 };
+                                                let Some(p) = p else { continue };
                                                 id = id
                                                     .checked_add(1)
                                                     .ok_or("ble_frame_id_exhausted")?;
-                                                let sealed = seal(&writer_record, &p)
+                                                let sealed = seal(&writer_record, &p.bytes)
                                                     .ok_or("ble_control_encode")?;
-                                                let payload = writer.payload()?.clamp(20, 512);
+                                                let payload = writer.payload()?.min(512);
+                                                if payload < 20 {
+                                                    return Err(format!(
+                                                        "ble_att_payload_bounds size={payload}"
+                                                    ));
+                                                }
+                                                let deadline = Instant::now() + FRAGMENT_AGE;
                                                 for fragment in
                                                     ble_frame::encode(1, id, &sealed, payload)
                                                         .ok_or("ble_fragment_bounds")?
@@ -541,20 +734,46 @@ impl Mux {
                                                     {
                                                         return Ok(());
                                                     }
-                                                    writer.write(&fragment)?;
+                                                    let remaining = deadline
+                                                        .saturating_duration_since(Instant::now());
+                                                    if remaining.is_zero() {
+                                                        return Err("ble_fragment_deadline".into());
+                                                    }
+                                                    writer.write(&fragment, remaining)?;
+                                                    fragments += 1;
+                                                }
+                                                sent[p.traffic as usize] += 1;
+                                                let completed = Instant::now();
+                                                send_max = send_max
+                                                    .max(completed.saturating_duration_since(p.at));
+                                                if let Some(sequence) = grant_sequence(&p.bytes) {
+                                                    if let Ok(mut recent) = grants.lock() {
+                                                        if recent.len() == 8 {
+                                                            recent.pop_front();
+                                                        }
+                                                        recent.push_back((sequence, completed));
+                                                    }
+                                                }
+                                                if p.terminal {
+                                                    return Err("host_permission_revoked".into());
                                                 }
                                             }
                                             Ok(())
                                         })();
                                         if let Err(e) = result {
                                             if let Ok(mut f) = failure.lock() {
-                                                *f = Some(e);
+                                                f.get_or_insert(e);
                                             }
                                         }
                                         writer_alive.store(false, Ordering::SeqCst);
                                     });
                                     let mut decoder = Decoder::default();
                                     let mut first_control = false;
+                                    let mut rx_at = Instant::now();
+                                    let mut rx = [0u32; 4];
+                                    let mut rx_fragments = 0u32;
+                                    let mut replacements = 0u32;
+                                    let mut decode_drops = 0u64;
                                     let ready_at = Instant::now();
                                     let receive_result = (|| -> Result<(), String> {
                                         while !stop.load(Ordering::SeqCst)
@@ -591,13 +810,24 @@ impl Mux {
                                                     .into());
                                                 }
                                             }
+                                            if rx_at.elapsed() >= Duration::from_secs(10) {
+                                                eprintln!("[esp32-ble] rx_stats generation={generation} elapsed_ms={} rx={rx:?} fragments={rx_fragments} snapshot_replaced={replacements} decode_drops={} att_payload={}",
+                                                    rx_at.elapsed().as_millis(), decoder.drops - decode_drops, link.payload()?);
+                                                rx_at = Instant::now();
+                                                rx = [0; 4];
+                                                rx_fragments = 0;
+                                                replacements = 0;
+                                                decode_drops = decoder.drops;
+                                            }
                                             for _ in 0..192 {
-                                                let Some((channel, fragment)) = link.receive()?
+                                                let Some((channel, received, fragment)) =
+                                                    link.receive()?
                                                 else {
                                                     break;
                                                 };
+                                                rx_fragments += 1;
                                                 let Some((kind, bytes)) =
-                                                    decoder.receive(&fragment, Instant::now())
+                                                    decoder.receive(&fragment, received)
                                                 else {
                                                     continue;
                                                 };
@@ -614,18 +844,30 @@ impl Mux {
                                                                 RuntimeStep::ControlFrame,
                                                             );
                                                         }
-                                                        tx.try_send(Packet {
+                                                        let traffic = Traffic::of(&bytes);
+                                                        rx[traffic as usize] += 1;
+                                                        let p = Packet {
                                                             endpoint: endpoint.clone(),
                                                             bytes,
-                                                            at: Instant::now(),
-                                                        })
-                                                        .map_err(|_| "ble_control_queue_overflow")?;
+                                                            at: received,
+                                                        };
+                                                        if traffic == Traffic::Snapshot {
+                                                            replacements +=
+                                                                u32::from(snapshots.push(p));
+                                                        } else {
+                                                            tx.try_send(p).map_err(|_| {
+                                                                "ble_control_rx_overflow"
+                                                            })?;
+                                                        }
                                                     }
-                                                    (2, 2) => atx.push(Packet {
-                                                        endpoint: endpoint.clone(),
-                                                        bytes,
-                                                        at: Instant::now(),
-                                                    }),
+                                                    (2, 2) => {
+                                                        rx[Traffic::Audio as usize] += 1;
+                                                        atx.push(Packet {
+                                                            endpoint: endpoint.clone(),
+                                                            bytes,
+                                                            at: received,
+                                                        });
+                                                    }
                                                     _ => {}
                                                 }
                                             }
@@ -633,7 +875,13 @@ impl Mux {
                                         }
                                         Ok(())
                                     })();
+                                    if let Err(reason) = &receive_result {
+                                        if let Ok(mut failure) = writer_failure.lock() {
+                                            failure.get_or_insert_with(|| reason.clone());
+                                        }
+                                    }
                                     alive.store(false, Ordering::SeqCst);
+                                    snapshots.clear(&endpoint);
                                     let _ = writer_thread.join();
                                     if let Ok(mut failure) = writer_failure.lock() {
                                         if let Some(e) = failure.take() {
@@ -643,16 +891,33 @@ impl Mux {
                                     receive_result
                                 })();
                                 alive.store(false, Ordering::SeqCst);
-                                if let Ok(mut m) = routes.lock() {
+                                let retired = routes.lock().ok().and_then(|mut m| {
                                     if m.get(&r.device).is_some_and(|p| p.generation == generation)
                                     {
-                                        m.remove(&r.device);
+                                        m.remove(&r.device)
+                                    } else {
+                                        None
                                     }
-                                }
+                                });
+                                let reason = result
+                                    .err()
+                                    .unwrap_or_else(|| "ble_runtime_disconnected".into());
+                                let (depth, high, oldest) = retired
+                                    .as_ref()
+                                    .and_then(|route| {
+                                        let q = route.send.0.lock().ok()?;
+                                        let oldest = [&q.required, &q.urgent]
+                                            .into_iter()
+                                            .filter_map(|lane| {
+                                                lane.front().map(|p| p.at.elapsed().as_millis())
+                                            })
+                                            .max()
+                                            .unwrap_or(0);
+                                        Some((q.required.len() + q.urgent.len(), q.high, oldest))
+                                    })
+                                    .unwrap_or_default();
+                                eprintln!("[esp32-ble] first_fault generation={generation} reason={reason} depth={depth} high={high} oldest_ms={oldest}");
                                 if let Ok(mut h) = shared.lock() {
-                                    let reason = result
-                                        .err()
-                                        .unwrap_or_else(|| "ble_runtime_disconnected".into());
                                     if let Some(p) = h.ble_pairing.as_mut().filter(|p| {
                                         p.device == r.device && p.generation == generation
                                     }) {
@@ -682,6 +947,7 @@ impl Mux {
             control: if wifi_ok { control.ok() } else { None },
             audio: if wifi_ok { audio.ok() } else { None },
             incoming,
+            incoming_snapshots,
             incoming_audio,
             routes,
             wake,
@@ -734,14 +1000,59 @@ impl Mux {
         }
     }
     pub fn close(&self, ep: &Endpoint) {
+        self.close_with_reason(ep, "host_closed_endpoint");
+    }
+
+    pub fn close_with_reason(&self, ep: &Endpoint, reason: &str) {
         if let Endpoint::Ble { device, generation } = ep {
             if let Ok(m) = self.routes.lock() {
                 if let Some(r) = m.get(device).filter(|r| r.generation == *generation) {
+                    if let Ok(mut failure) = r.failure.lock() {
+                        failure.get_or_insert_with(|| reason.into());
+                    }
                     r.alive.store(false, Ordering::SeqCst);
+                    r.send.1.notify_one();
                 }
             }
         }
     }
+    pub fn retire_with_revoke(&self, packet: &[u8], endpoint: &Endpoint) {
+        if let Endpoint::Ble { device, generation } = endpoint {
+            let Ok(routes) = self.routes.lock() else {
+                return;
+            };
+            let Some(route) = routes
+                .get(device)
+                .filter(|route| route.generation == *generation)
+            else {
+                return;
+            };
+            route.ready.store(false, Ordering::SeqCst);
+            if let Ok(mut queue) = route.send.0.lock() {
+                queue.retire(packet, Instant::now());
+                route.send.1.notify_one();
+            } else {
+                route.alive.store(false, Ordering::SeqCst);
+            };
+        } else {
+            let _ = self.send_to(packet, endpoint.clone());
+        }
+    }
+
+    pub fn grant_sent_at(&self, endpoint: &Endpoint, sequence: u32) -> Option<Instant> {
+        let Endpoint::Ble { device, generation } = endpoint else {
+            return None;
+        };
+        let routes = self.routes.lock().ok()?;
+        let route = routes
+            .get(device)
+            .filter(|route| route.generation == *generation)?;
+        let grants = route.grants.lock().ok()?;
+        grants
+            .iter()
+            .find_map(|&(seq, at)| (seq == sequence).then_some(at))
+    }
+
     pub fn send_to(&self, p: &[u8], ep: Endpoint) -> io::Result<usize> {
         match ep {
             Endpoint::Wifi(addr) => self
@@ -759,36 +1070,59 @@ impl Mux {
                             && r.ready.load(Ordering::SeqCst)
                     })
                     .ok_or_else(unavailable)?;
-                r.send.try_send(p.to_vec()).map_err(|_| {
-                    r.alive.store(false, Ordering::SeqCst);
-                    unavailable()
-                })?;
+                r.send
+                    .0
+                    .lock()
+                    .map_err(|_| unavailable())?
+                    .push(p, Instant::now(), 32)
+                    .map_err(|reason| {
+                        if let Ok(mut failure) = r.failure.lock() {
+                            failure.get_or_insert_with(|| reason.into());
+                        }
+                        r.alive.store(false, Ordering::SeqCst);
+                        r.send.1.notify_one();
+                        unavailable()
+                    })?;
+                r.send.1.notify_one();
                 Ok(p.len())
             }
         }
     }
-    pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, Endpoint)> {
+    pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, Endpoint, Instant)> {
         self.receive(buf, false)
     }
     pub fn recv_audio(&self, buf: &mut [u8]) -> io::Result<(usize, Endpoint)> {
-        self.receive(buf, true)
+        self.receive(buf, true).map(|(n, e, _)| (n, e))
     }
-    fn receive(&self, buf: &mut [u8], audio: bool) -> io::Result<(usize, Endpoint)> {
+    fn receive(&self, buf: &mut [u8], audio: bool) -> io::Result<(usize, Endpoint, Instant)> {
         for _ in 0..128 {
             let packet = if audio {
                 self.incoming_audio.pop()
             } else {
-                self.incoming.try_recv().ok()
+                self.incoming
+                    .try_recv()
+                    .ok()
+                    .or_else(|| self.incoming_snapshots.pop())
             };
             let Some(p) = packet else { break };
-            if !self.active(&p.endpoint)
-                || p.at.elapsed() > Duration::from_millis(if audio { 100 } else { 1200 })
-                || p.bytes.len() > buf.len()
+            if !self.active(&p.endpoint) || p.bytes.len() > buf.len() {
+                continue;
+            }
+            let replaceable = audio || Traffic::of(&p.bytes) == Traffic::Snapshot;
+            if p.at.elapsed()
+                >= if replaceable {
+                    Duration::from_millis(100)
+                } else {
+                    QUEUE_AGE
+                }
             {
+                if !replaceable {
+                    self.close_with_reason(&p.endpoint, "ble_control_rx_queue_deadline");
+                }
                 continue;
             }
             buf[..p.bytes.len()].copy_from_slice(&p.bytes);
-            return Ok((p.bytes.len(), p.endpoint));
+            return Ok((p.bytes.len(), p.endpoint, p.at));
         }
         let s = if audio { &self.audio } else { &self.control };
         if let Some(s) = s {
@@ -804,6 +1138,7 @@ impl Mux {
                             } else {
                                 source
                             }),
+                            Instant::now(),
                         ))
                     }
                     Ok(_) => continue,
@@ -862,15 +1197,15 @@ mod isolation_tests {
     use super::*;
     fn isolated() -> (
         Mux,
-        SyncSender<Packet>,
+        mpsc::SyncSender<Packet>,
         AudioInbox,
-        Receiver<Vec<u8>>,
+        Outbound,
         Endpoint,
     ) {
         let (ct, cr) = mpsc::sync_channel(4);
         let ar = AudioInbox::default();
         let at = ar.clone();
-        let (send, receive) = mpsc::sync_channel(1);
+        let receive = Outbound::default();
         let endpoint = Endpoint::Ble {
             device: "AABBCCDDEEFF".into(),
             generation: 5,
@@ -879,7 +1214,9 @@ mod isolation_tests {
             "AABBCCDDEEFF".into(),
             Route {
                 generation: 5,
-                send,
+                send: receive.clone(),
+                failure: Arc::default(),
+                grants: GrantSends::default(),
                 alive: Arc::new(AtomicBool::new(true)),
                 ready: Arc::new(AtomicBool::new(true)),
             },
@@ -889,6 +1226,7 @@ mod isolation_tests {
                 control: None,
                 audio: None,
                 incoming: cr,
+                incoming_snapshots: SnapshotInbox::default(),
                 incoming_audio: ar,
                 routes,
                 wake: Arc::new(AtomicBool::new(false)),
@@ -900,6 +1238,72 @@ mod isolation_tests {
             endpoint,
         )
     }
+    #[test]
+    fn required_lane_survives_urgent_bursts_and_exact_retries_coalesce() {
+        let mut queue = OutboundQueue::default();
+        let now = Instant::now();
+        queue.push(b"X1|U|handshake", now, 4).unwrap();
+        for packet in [b"X1|A|1", b"X1|A|1", b"X1|A|2", b"X1|A|3", b"X1|A|4"] {
+            queue.push(packet, now, 4).unwrap();
+        }
+        assert!(queue.push(b"X1|A|5", now, 4).is_err());
+        let order: Vec<_> = (0..5)
+            .map(|_| queue.pop(now).unwrap().unwrap().bytes)
+            .collect();
+        assert_eq!(
+            order,
+            [
+                b"X1|A|1".as_slice(),
+                b"X1|A|2",
+                b"X1|A|3",
+                b"X1|U|handshake",
+                b"X1|A|4"
+            ]
+        );
+        queue.push(b"X1|A|6", now, 4).unwrap();
+        assert!(matches!(
+            queue.pop(now + QUEUE_AGE),
+            Err("ble_control_queue_deadline")
+        ));
+        queue.retire(b"X1|G|revoke", now + QUEUE_AGE);
+        let terminal = queue.pop(now + QUEUE_AGE).unwrap().unwrap();
+        assert!(terminal.terminal);
+        assert_eq!(terminal.bytes, b"X1|G|revoke");
+        assert!(queue.pop(now + QUEUE_AGE).unwrap().is_none());
+    }
+
+    #[test]
+    fn periodic_snapshots_are_latest_only_and_isolated_by_generation() {
+        let (mux, _, _, _, endpoint) = isolated();
+        let old = Endpoint::Ble {
+            device: "AABBCCDDEEFF".into(),
+            generation: 4,
+        };
+        let now = Instant::now();
+        for (endpoint, seq, replaced) in [
+            (endpoint.clone(), b'1', false),
+            (old, b'2', false),
+            (endpoint.clone(), b'3', true),
+        ] {
+            let mut bytes = b"X1|E|device|dn|hn|seq|BUTTON_SAMPLE:0:50:0|".to_vec();
+            bytes.push(seq);
+            assert_eq!(
+                mux.incoming_snapshots.push(Packet {
+                    endpoint,
+                    bytes,
+                    at: now
+                }),
+                replaced
+            );
+        }
+        let mut buf = [0; 80];
+        let (n, source, _) = mux.recv_from(&mut buf).unwrap();
+        assert_eq!(source, endpoint);
+        assert_eq!(buf[n - 1], b'3');
+        assert!(mux.recv_from(&mut buf).is_err());
+        assert!(mux.active(&endpoint));
+    }
+
     #[test]
     fn pending_ble_route_carries_no_control_until_gatt_is_ready() {
         let (mux, tx, _, _, endpoint) = isolated();
@@ -937,11 +1341,21 @@ mod isolation_tests {
             at: Instant::now(),
         })
         .unwrap();
-        let (n, source) = mux.recv_from(&mut buf).unwrap();
+        let (n, source, _) = mux.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..n], bytes);
         assert_eq!(source, endpoint);
         mux.send_to(&bytes, endpoint.clone()).unwrap();
-        assert_eq!(receive.recv().unwrap(), bytes);
+        assert_eq!(
+            receive
+                .0
+                .lock()
+                .unwrap()
+                .pop(Instant::now())
+                .unwrap()
+                .unwrap()
+                .bytes,
+            bytes
+        );
         at.push(Packet {
             endpoint: endpoint.clone(),
             bytes: vec![8; 688],
@@ -954,8 +1368,10 @@ mod isolation_tests {
     #[test]
     fn control_overflow_closes_link_and_never_changes_another_transport() {
         let (mux, _ct, _at, _receive, endpoint) = isolated();
-        mux.send_to(b"one", endpoint.clone()).unwrap();
-        assert!(mux.send_to(b"two", endpoint.clone()).is_err());
+        for n in 0..32 {
+            mux.send_to(&[n], endpoint.clone()).unwrap();
+        }
+        assert!(mux.send_to(b"overflow", endpoint.clone()).is_err());
         assert!(!mux.active(&endpoint));
         assert!(mux
             .send_to(b"wifi", Endpoint::Wifi("127.0.0.1:3334".parse().unwrap()))

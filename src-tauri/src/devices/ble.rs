@@ -16,24 +16,35 @@ pub(super) static DISCOVERY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(super) static ENROLLING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+pub(super) type ReceivedFragment = (u8, std::time::Instant, Vec<u8>);
+
+#[derive(Clone, Copy)]
+pub(super) enum NotificationFault {
+    Bounds = 1,
+    Overflow,
+    #[cfg(windows)]
+    Read,
+    Disconnected = 4,
+}
+
 pub(super) struct Inbox {
     control: std::sync::mpsc::Receiver<(std::time::Instant, Vec<u8>)>,
     audio:
         std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(std::time::Instant, Vec<u8>)>>>,
-    failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    failed: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 #[derive(Clone)]
 pub(super) struct Notifications {
     control: std::sync::mpsc::SyncSender<(std::time::Instant, Vec<u8>)>,
     audio:
         std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(std::time::Instant, Vec<u8>)>>>,
-    failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    failed: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 impl Inbox {
     pub fn new() -> (Self, Notifications) {
         let (ct, control) = std::sync::mpsc::sync_channel(128);
         let audio = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
-        let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failed = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         (
             Self {
                 control,
@@ -47,20 +58,27 @@ impl Inbox {
             },
         )
     }
-    pub fn receive(&self) -> Result<Option<(u8, Vec<u8>)>, String> {
-        if self.failed.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err("ble_notification_overflow_or_disconnect".into());
+    pub fn receive(&self) -> Result<Option<ReceivedFragment>, String> {
+        let fault = match self.failed.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => None,
+            1 => Some("ble_notification_bounds"),
+            2 => Some("ble_notification_overflow"),
+            3 => Some("ble_notification_read"),
+            _ => Some("ble_runtime_disconnected"),
+        };
+        if let Some(reason) = fault {
+            return Err(reason.into());
         }
         if let Ok((at, p)) = self.control.try_recv() {
-            if at.elapsed() >= std::time::Duration::from_millis(1200) {
+            if at.elapsed() >= std::time::Duration::from_millis(400) {
                 return Err("ble_control_notification_stale".into());
             }
-            return Ok(Some((1, p)));
+            return Ok(Some((1, at, p)));
         }
         let mut audio = self.audio.lock().map_err(|_| "ble_audio_queue_lock")?;
         while let Some((at, p)) = audio.pop_front() {
             if at.elapsed() < std::time::Duration::from_millis(100) {
-                return Ok(Some((2, p)));
+                return Ok(Some((2, at, p)));
             }
         }
         Ok(None)
@@ -69,7 +87,7 @@ impl Inbox {
 impl Notifications {
     pub fn push(&self, kind: u8, bytes: Vec<u8>) {
         if bytes.len() > 512 {
-            self.fail();
+            self.fail(NotificationFault::Bounds);
             return;
         }
         if kind == 1 {
@@ -78,7 +96,7 @@ impl Notifications {
                 .try_send((std::time::Instant::now(), bytes))
                 .is_err()
             {
-                self.fail();
+                self.fail(NotificationFault::Overflow);
             }
         } else {
             if let Ok(mut queue) = self.audio.lock() {
@@ -89,8 +107,11 @@ impl Notifications {
             }
         }
     }
-    pub fn fail(&self) {
-        self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
+    pub fn fail(&self, reason: NotificationFault) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _ = self
+            .failed
+            .compare_exchange(0, reason as u8, SeqCst, SeqCst);
     }
 }
 

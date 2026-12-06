@@ -783,7 +783,7 @@ impl RuntimeLink {
                             .and_then(|b| read(&b).map_err(|_| ()))
                         {
                             Ok(p) => queue.push(kind, p),
-                            Err(_) => queue.fail(),
+                            Err(_) => queue.fail(super::NotificationFault::Read),
                         }
                     }
                     Ok(())
@@ -825,14 +825,14 @@ impl RuntimeLink {
                             s != windows::Devices::Bluetooth::BluetoothConnectionStatus::Connected
                         })
                     }) {
-                        queue.fail();
+                        queue.fail(super::NotificationFault::Disconnected);
                     }
                     Ok(())
                 })),
         )?);
         let queue = notifications.clone();
         link.session_status_token=Some(win_at("runtime_session_handler", session.SessionStatusChanged(&TypedEventHandler::<GattSession,windows::Devices::Bluetooth::GenericAttributeProfile::GattSessionStatusChangedEventArgs>::new(move |_,args|{
-            if args.as_ref().is_none_or(|a|a.Status().map_or(true,|s|s!=GattSessionStatus::Active)){queue.fail();}Ok(())
+            if args.as_ref().is_none_or(|a|a.Status().map_or(true,|s|s!=GattSessionStatus::Active)){queue.fail(super::NotificationFault::Disconnected);}Ok(())
         })))?);
         while win_at("runtime_session_status", session.SessionStatus())?
             != GattSessionStatus::Active
@@ -861,7 +861,7 @@ impl RuntimeLink {
             .MaxPduSize())?
         .saturating_sub(3) as usize)
     }
-    pub fn receive(&self) -> Result<Option<(u8, Vec<u8>)>, String> {
+    pub fn receive(&self) -> Result<Option<super::ReceivedFragment>, String> {
         if win(self.owner.device.ConnectionStatus())?
             != windows::Devices::Bluetooth::BluetoothConnectionStatus::Connected
             || win(self
@@ -911,17 +911,24 @@ impl RuntimeWriter {
     pub fn payload(&self) -> Result<usize, String> {
         Ok(win(self.session.MaxPduSize())?.saturating_sub(3) as usize)
     }
-    pub fn write(&self, bytes: &[u8]) -> Result<(), String> {
+    pub fn write(&self, bytes: &[u8], timeout: Duration) -> Result<(), String> {
         let writer = win(DataWriter::new())?;
         win(writer.WriteBytes(bytes))?;
         let status = runtime_wait(
             win(self
                 .write
                 .WriteValueWithResultAsync(&win(writer.DetachBuffer())?))?,
-            Duration::from_millis(500),
+            timeout,
         )?;
-        if win(status.Status())? != GattCommunicationStatus::Success {
-            return Err("ble_runtime_write_failed".into());
+        let communication = win(status.Status())?;
+        if communication != GattCommunicationStatus::Success {
+            let protocol = status
+                .ProtocolError()
+                .ok()
+                .and_then(|value| value.Value().ok());
+            return Err(format!(
+                "ble_runtime_write_failed status={communication:?} protocol={protocol:?}"
+            ));
         }
         Ok(())
     }

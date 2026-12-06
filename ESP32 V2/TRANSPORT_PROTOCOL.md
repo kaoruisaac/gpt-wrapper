@@ -1,4 +1,4 @@
-# ESP32 V2 Wi-Fi + BLE transport (firmware 0.9.0)
+# ESP32 V2 Wi-Fi + BLE transport (firmware 0.9.1)
 
 ## Scope and authorization
 
@@ -11,8 +11,8 @@ The virtual microphone remains Windows VB-CABLE / macOS `VB-Cable` (the exact
 Core Audio device name). PCM remains 16 kHz, signed16, mono, 320 samples / 20 ms;
 the bridge retains +12 dB, limiter, jitter buffer and 48 kHz playback.
 
-Decision confirmed by the user on 2026-12-03: macOS preserves its current behavior
-while the screen is locked. Sleep and switching out of the user session revoke
+The user confirmed on 2026-12-03 and reaffirmed on 2026-12-06 that macOS
+preserves its current behavior while the screen is locked. Sleep and switching out of the user session revoke
 work. Windows screen lock continues to revoke work. This is the explicit macOS
 exception to the implementation plan's general lock-revocation rule.
 
@@ -48,8 +48,8 @@ connection and session for each retry.
 Windows owns and removes ValueChanged / device / GattSession status handlers.
 macOS owns subscription streams and disconnects/unsubscribes on close. A dedicated
 writer prevents GATT write waits from blocking the notification reader. Runtime
-GATT operations time out; individual control writes allow at most 500 ms. Original
-1200 ms permission and 2 s heartbeat deadlines are unchanged.
+Each outbound runtime control message has a 200 ms fragment deadline shared by all
+serial writes. The 1200 ms permission and 2 s heartbeat deadlines are unchanged.
 
 ## Framing: BTF/1
 
@@ -80,14 +80,31 @@ writer; firmware requires contiguous indices and expires assembly at 200 ms.
 Reconnection discards all assembly state. Notification channels must match the
 framed type.
 
-Control has priority between audio fragments. Firmware keeps a bounded 16-message
-control queue, 32 write-fragment slots and at most **one** encrypted audio frame
-queued or fragmenting. Control overflow closes the session. Native control queues
-also fail closed; audio queues evict old data, reject data older than 100 ms, and
-never grow without bound. Firmware tests the current audio gate and connection
-generation before each fragment. PTT release / Submit / lease expiry close capture
-and discard queued audio; encrypted sequence numbers are consumed on every
-attempt and never reused within session material.
+Control has priority between audio fragments. Firmware has an eight-message
+urgent lane for grant ACK and reset, a 16-message ordered lane with four slots
+reserved for deadline traffic, 32 write-fragment slots, and one replaceable
+snapshot slot. The desktop has two 32-message outbound lanes and one assembled
+snapshot slot per BLE endpoint, separate from the bounded reliable inbox.
+A waiting ordered message gets a turn after at most three urgent messages.
+Firmware preserves the relative order of STATE and input on the ordered lane.
+BTF/1 IDs are assigned when a complete message is selected. Control fragments
+from different messages never interleave. Firmware envelopes an optional sample
+at selection. Optional samples older than 100 ms in their replaceable slot are
+dropped. Required control queued for 400 ms fails closed. A receiver counts
+incomplete BTF/1 envelopes and cannot determine their application traffic class.
+Required application messages retain their ACK deadlines.
+
+Firmware carries at most **one** encrypted audio frame queued or fragmenting.
+Desktop audio queues evict old data and reject audio older than 100 ms.
+Firmware tests the audio gate and connection generation before each fragment.
+PTT release, Submit and lease expiry close capture and discard queued audio.
+Encrypted sequence numbers are consumed on every attempt and never reused
+within session material.
+
+The minimum ATT MTU of 23 leaves 8 data bytes per BTF fragment. A 300-byte
+authenticated envelope thus needs 38 fragments at MTU 23 and two at MTU 247.
+Serial writes at the minimum MTU may miss the 200 ms bound. Capture actual MTU,
+fragment counts and the first fault when measuring BLE goodput.
 
 ## Authentication and transport binding
 
@@ -118,6 +135,65 @@ key and the existing device + fresh deviceNonce + fresh hostNonce context. This
 binds control and audio to the transport/domain/version/pair and fresh session.
 AES-GCM validation and replay checks run after complete frame assembly. BLE link
 encryption is not a substitute for application authentication or P8AU encryption.
+
+## Runtime control modes
+
+After the authenticated version exchange and an accepted runtime grant, new
+firmware offers signed `X1|T` with `buttonEdges2`. The host echoes `X1|U` after
+verifying the session, transport readiness, compatible role, and live durable
+Paired record. For BLE FINALIZED, the host also requires `X1|F` for this session
+and pair. Pending enrollment still requires matching the original finalization
+nonces before promotion. U2 confirms readiness and promotion. PTT permission
+continues to use its own signed grant.
+
+Firmware sends up to three T2 offers at 400 ms intervals, then offers
+`buttonEdges1` if no matching U2 arrived. An accepted legacy choice is sticky for
+that session. Legacy peers use the 25 ms periodic `BUTTON_STATE`, required ACKs
+and recurring management exchange. A new authentication renegotiates capabilities.
+
+| Class | Traffic | Delivery |
+| --- | --- | --- |
+| Reliable | Session setup, `BUTTON_BASELINE`, `BUTTON_EDGE`, safety transitions | The watermark-zero baseline and raw edges retain their original signed bytes and sequence until ACK. Edges before baseline ACK wait and are released in sequence order. Duplicate baseline and edge frames receive an ACK and are applied at most once. |
+| Deadline | `X1\|E` STATE, `X1\|A`, `X1\|G/K` | STATE and grants run at 400 ms. A pending optimized STATE keeps its original delivery deadline. Release and reset retain required delivery. |
+| Replaceable | `BUTTON_SAMPLE:watermark:millis:mask` in `X1\|E` | This is the optimized periodic BUTTON_STATE. It is latest-only on BLE, best effort on both transports, and has no ACK or retransmission. |
+| Lossy | Encrypted P8AU | Frames can be discarded under backpressure or when the audio gate closes. |
+
+GPIO debounce stays at 25 ms. Mask changes, including the safety-inhibit bit,
+produce a reliable edge. The baseline starts as soon as raw mode is active.
+After any change, 25 ms samples through at least 125 ms cover the inclusive
+100 ms arbitration window. Steady held buttons use 100 ms and steady physical
+all-released uses 500 ms. The inhibit bit remains in each sample even when all
+physical buttons are released. The desktop still classifies combinations and
+400 ms long presses using device time. The 10-second watchdog, contiguous
+edge watermarks and all-release rearm are unchanged. A 1000 ms idle evidence
+gap can tolerate one lost sample. An unresolved edge gap or resumed evidence
+after a gap beyond 1200 ms requires a new authenticated session.
+
+Reliable retries reuse signed bytes and sequence. They start 180 ms after
+transmission and allow up to five attempts within the original 1200 ms delivery
+deadline. Optional sequence gaps do not advance required replay or the edge
+watermark. Raw traffic does not refresh desktop control freshness. The existing
+1200 ms grant/required ACK and 2000 ms control heartbeat bounds still apply.
+A retired BLE route discards unsent work and makes a bounded final attempt to
+deliver the deny grant at the next complete-message boundary. A physical reset
+inhibits audio locally and proceeds at ACK, transport failure or the 1200 ms
+delivery deadline.
+
+After verifying U2, firmware stops recurring P6 O, X1 V/R and BLE X1 F for that
+session. Readiness, version and proof still retry during negotiation, discovery,
+provisioning and reconnect. The optimized steady idle budget is 2 snapshots,
+2.5 STATE, 2.5 STATE ACK, 2.5 grants and 2.5 grant ACKs per second. That totals
+12 logical messages/s across both directions before retries. BTF fragments are
+counted separately.
+
+The 10-second logs report negotiated mode, logical counts by traffic class,
+snapshot replacement/drop counts, retries, queue depth and high-water, send
+latency, ACK timing and BLE MTU/fragment counts where applicable. Desktop expiry
+distinguishes `transport_inactive` from `state_freshness`. Firmware reports its
+first failure before clearing session state. Host BLE send completion means the
+last GATT write completed. Firmware send completion means NimBLE accepted its
+last notification. The remote X1 ACK is tracked separately. Compare counters
+over matching elapsed intervals. Use current measurements to assess power.
 
 ## Pairing and finalize proof
 
@@ -167,11 +243,13 @@ PAIRED data as Wi-Fi without reset or an NVS rewrite. New saves use one atomic
 schema-2 blob: native PairHeader (schema/state/key/transaction/transport) followed
 by wifi_config_t only for Wi-Fi. BLE blobs omit credentials and never call
 esp_wifi_get_config. Length, schema, enum, state, transaction and nonzero key are
-validated; corrupt/unknown data does not become a runtime pair. Reset markers and
+validated. Corrupt/unknown data does not become a runtime pair. Reset markers and
 physical PTT+Submit 5-second reset remain; reset initializes Wi-Fi briefly if
-needed to clear saved credentials. Firmware downgrade cannot read schema 2;
-use physical reset and re-pair if downgrading. Never use Erase All Flash merely
-for this upgrade.
+needed to clear saved credentials. Firmware older than schema 2 cannot read
+schema 2. To roll back this optimization, use the preceding BLE-capable app and
+firmware (54d2c9c) with the same desktop OS user, device store and ESP32 NVS
+partition. That revision uses the same record formats and legacy control mode.
+Retain a backup of the app configuration and preserve NVS during the rollback.
 
 ## Power and verification boundary
 

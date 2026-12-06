@@ -24,7 +24,7 @@ impl Evidence {
         let mut p = action.split(':');
         let edge = match p.next()? {
             "BUTTON_EDGE" => true,
-            "BUTTON_STATE" => false,
+            "BUTTON_STATE" | "BUTTON_BASELINE" | "BUTTON_SAMPLE" => false,
             _ => return None,
         };
         fn n(s: &str) -> Option<u32> {
@@ -404,7 +404,7 @@ impl Stream {
     }
     #[cfg(test)]
     fn input(&mut self, e: Evidence, now: Instant, allowed: bool) -> Vec<Action> {
-        self.input_context(e, Context::default(), now, allowed)
+        self.input_context(e, Context::default(), now, now, allowed)
             .actions
             .into_iter()
             .map(|(action, _)| action)
@@ -416,6 +416,7 @@ impl Stream {
         e: Evidence,
         context: Context,
         now: Instant,
+        received: Instant,
         allowed: bool,
     ) -> Decision {
         let generation = self.generation;
@@ -429,14 +430,14 @@ impl Stream {
         let sample = Sample {
             evidence: e,
             context,
-            received: now,
+            received,
             generation,
         };
         if self.water.is_none() {
             // Only the initial watermark-zero snapshot establishes session origin.
             // If lost, wait boundedly and resync without replaying startup input.
             if !e.edge && e.water == 0 {
-                self.baseline(e, now);
+                self.baseline(e, received);
             } else {
                 self.gap.get_or_insert(now);
                 if !e.edge {
@@ -552,6 +553,54 @@ mod tests {
             self.send(false, self.water, time, mask, time.into())
         }
     }
+    #[test]
+    fn adaptive_idle_tolerates_one_lost_sample_and_resyncs_on_excess_gap() {
+        let mut f = F::new();
+        assert!(f.state(500, 0).is_empty());
+        assert!(f.state(1500, 0).is_empty()); // 1000 ms since the last evidence
+        assert!(!f.s.desynchronized);
+        f.s.tick(f.host + Duration::from_millis(2999));
+        assert!(!f.s.desynchronized); // optional loss alone did not schedule a timeout
+        assert!(f.state(3000, 0).is_empty());
+        assert!(f.s.desynchronized);
+        assert!(f.edge(3025, 2).is_empty());
+    }
+
+    #[test]
+    fn adaptive_held_evidence_advances_submit_and_switch_without_release() {
+        for (key, expected) in [(2, Action::Submit), (4, Action::Create)] {
+            let mut f = F::new();
+            assert!(f.state(500, 0).is_empty());
+            assert!(f.edge(510, key).is_empty());
+            for delta in [25, 50, 75, 100, 125, 225, 325, 425] {
+                let actions = f.state(510 + delta, key);
+                if delta == if key == 2 { 125 } else { 425 } {
+                    assert_eq!(actions, vec![expected]);
+                } else {
+                    assert!(actions.is_empty());
+                }
+            }
+            assert!(f.edge(950, 0).is_empty());
+        }
+    }
+
+    #[test]
+    fn received_timestamp_cannot_be_refreshed_by_processing_backlog() {
+        let mut f = F::new();
+        let packet = Evidence {
+            edge: true,
+            water: 1,
+            time: 100,
+            mask: 2,
+        };
+        let received = f.host + Duration::from_millis(100);
+        let processed = received + DELIVERY;
+        let decisions =
+            f.s.input_context(packet, Context::default(), processed, received, true);
+        assert!(decisions.actions.is_empty());
+        assert!(f.s.desynchronized);
+    }
+
     #[test]
     fn both_orders_inclusive_overlap_and_duration_boundaries() {
         for first in [2, 4] {

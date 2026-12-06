@@ -1,4 +1,4 @@
-use super::transport::{runtime_step, RuntimePairing, RuntimeStep};
+use super::transport::{runtime_step, RuntimePairing, RuntimeStep, Traffic};
 use super::{
     audio::{Bridge, Codec},
     control::{Controls, Frame, Kind},
@@ -48,6 +48,58 @@ pub struct HostState {
     pub runtime: Runtime,
     pub sessions: HashMap<String, (String, String)>,
 }
+#[derive(Default)]
+struct RawWire {
+    offered: bool,
+    legacy: bool,
+    baseline: Option<Frame>,
+    sample_seq: u32,
+}
+
+impl RawWire {
+    fn offer(&mut self, capability: &str, ready: bool) -> bool {
+        match capability {
+            "buttonEdges2" if ready && !self.legacy => self.offered = true,
+            "buttonEdges1" if self.baseline.is_none() => {
+                self.legacy = true;
+                self.offered = false;
+            }
+            "submitSwitch1" => (),
+            _ => return false,
+        }
+        true
+    }
+
+    // None rejects the frame; Some(false) accepts disposable evidence without an ACK.
+    fn delivery(&mut self, frame: &Frame, raw: crate::raw_buttons::Evidence) -> Option<bool> {
+        match frame.action.split(':').next()? {
+            "BUTTON_BASELINE" if self.offered && raw.water == 0 => {
+                let baseline = self.baseline.get_or_insert_with(|| frame.clone());
+                (frame == baseline).then_some(true)
+            }
+            "BUTTON_EDGE"
+                if self.legacy
+                    || self
+                        .baseline
+                        .as_ref()
+                        .is_some_and(|baseline| frame.seq > baseline.seq) =>
+            {
+                Some(true)
+            }
+            "BUTTON_STATE" if self.legacy => Some(true),
+            "BUTTON_SAMPLE"
+                if self.baseline.as_ref().is_some_and(|baseline| {
+                    frame.seq > baseline.seq && frame.seq > self.sample_seq
+                }) =>
+            {
+                self.sample_seq = frame.seq;
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+}
+
 struct Peer {
     record: Record,
     endpoint: Endpoint,
@@ -66,6 +118,9 @@ struct Peer {
     // Dropping the peer or revoking Wi-Fi-only control invalidates queued UI work.
     switch_tab_session: Option<Arc<()>>,
     raw_capable: bool,
+    raw_wire: RawWire,
+    stats: ProtocolStats,
+    protocol_fault: Option<&'static str>,
     raw_barrier: u32,
     raw_permission: Option<Instant>,
     raw_grants: VecDeque<(String, Instant, bool)>,
@@ -78,7 +133,65 @@ struct Peer {
     invalid_frames: u64,
     bad_tags: u64,
 }
+struct ProtocolStats {
+    at: Instant,
+    rx: [u64; 4],
+    tx: [u64; 4],
+    grant_ack: Option<Instant>,
+    ack_max: Duration,
+}
+
+impl ProtocolStats {
+    fn new() -> Self {
+        Self {
+            at: Instant::now(),
+            rx: [0; 4],
+            tx: [0; 4],
+            grant_ack: None,
+            ack_max: Duration::ZERO,
+        }
+    }
+}
+
 impl Peer {
+    fn protocol_mode(&self) -> &'static str {
+        if self.raw_wire.baseline.is_some() {
+            "optimized"
+        } else if self.raw_wire.legacy {
+            "legacy"
+        } else if self.raw_wire.offered {
+            "offered"
+        } else {
+            "unnegotiated"
+        }
+    }
+
+    fn send(&mut self, control: &Mux, packet: &str) -> bool {
+        if control
+            .send_to(packet.as_bytes(), self.endpoint.clone())
+            .is_err()
+        {
+            return false;
+        }
+        if self.endpoint.transport() == Transport::Wifi {
+            self.stats.tx[Traffic::of(packet.as_bytes()) as usize] += 1;
+        }
+        true
+    }
+
+    fn log_protocol_stats(&mut self) {
+        if !self.authenticated || self.stats.at.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        eprintln!("[esp32-receiver] protocol_stats mode={} transport={:?} elapsed_ms={} tx_udp={:?} rx={:?} state_age_ms={} grant_ack_age_ms={:?} grant_ack_max_ms={}",
+            self.protocol_mode(), self.endpoint.transport(), self.stats.at.elapsed().as_millis(),
+            self.stats.tx, self.stats.rx, self.last_state.elapsed().as_millis(),
+            self.stats.grant_ack.map(|ack| ack.elapsed().as_millis()), self.stats.ack_max.as_millis());
+        let grant_ack = self.stats.grant_ack;
+        self.stats = ProtocolStats::new();
+        self.stats.grant_ack = grant_ack;
+    }
+
     // The live record, not the snapshot from discovery, determines whether
     // this is a runtime session. BLE+Wi-Fi is expected during provisioning.
     fn observe_ble_online(&mut self, records: &HashMap<String, Record>) {
@@ -140,6 +253,7 @@ impl Peer {
         frame: &Frame,
         raw: crate::raw_buttons::Evidence,
         now: Instant,
+        received: Instant,
         allowed: bool,
     ) -> crate::raw_buttons::Decision {
         let generation = self.raw.generation;
@@ -151,6 +265,7 @@ impl Peer {
                 talking: frame.mode == "TALK" && frame.ptt && !frame.submit,
             },
             now,
+            received,
             allowed,
         );
         if generation != self.raw.generation {
@@ -539,9 +654,6 @@ fn run(
                 || (was_audio && !audio_ready)
                 || shared.lock().is_ok_and(|h| h.runtime.route_error.is_some());
             cancel(shared, app, notify);
-            for p in peers.values() {
-                control.close(&p.endpoint);
-            }
             peers.clear();
             let h = shared.lock().map_err(|_| "host_lock")?;
             revision = h.runtime.invalidate;
@@ -563,6 +675,9 @@ fn run(
             {
                 peer.raw.cancel();
                 peer.clear_raw_work();
+                if peer.raw_wire.baseline.is_some() {
+                    peer.protocol_fault = Some("grant_ack_timeout");
+                }
             }
             if peer
                 .pending_ptt
@@ -584,18 +699,24 @@ fn run(
             .map(|s| s.identity.device.clone());
         let mut expired_switch_peer = false;
         peers.retain(|id, p| {
+            p.log_protocol_stats();
             let record_matches = records
                 .get(id)
                 .is_some_and(|r| r.pair_id == p.record.pair_id && r.key == p.record.key && r.transport==p.record.transport);
-            let keep = record_matches
-                && control.active(&p.endpoint)
-                && !p.raw.desynchronized
-                && p.last_state.elapsed() < Duration::from_secs(if p.authenticated { 2 } else { 3 })
-                && p.began.elapsed() < Duration::from_secs(86400);
+            let transport_active = control.active(&p.endpoint);
+            let state_expired = p.last_state.elapsed() >= Duration::from_secs(if p.authenticated { 2 } else { 3 });
+            let reason = if let Some(fault) = p.protocol_fault { fault }
+                else if !record_matches { "record_changed" }
+                else if !transport_active { "transport_inactive" }
+                else if p.raw.desynchronized { "raw_desynchronized" }
+                else if state_expired { "state_freshness" }
+                else if p.began.elapsed() >= Duration::from_secs(86400) { "session_age" }
+                else { "" };
+            let keep = reason.is_empty();
             if !keep {
                 expired_switch_peer |= p.switch_tab_session.is_some();
-                eprintln!("[esp32-receiver] peer_expired raw_desynchronized={} record_changed={} authenticated={} control_age_ms={} session_age_ms={} seq={} invalid_frames={} bad_tags={}",
-                    p.raw.desynchronized, !record_matches, p.authenticated, p.last_state.elapsed().as_millis(),
+                eprintln!("[esp32-receiver] peer_expired reason={reason} mode={} active={transport_active} stale_state={state_expired} raw_desynchronized={} record_changed={} authenticated={} control_age_ms={} session_age_ms={} seq={} invalid_frames={} bad_tags={}",
+                    p.protocol_mode(), p.raw.desynchronized, !record_matches, p.authenticated, p.last_state.elapsed().as_millis(),
                     p.began.elapsed().as_millis(), p.seq, p.invalid_frames, p.bad_tags);
             }
             if !keep {
@@ -606,7 +727,7 @@ fn run(
                         }
                     }
                 }
-                control.close(&p.endpoint);
+                control.close_with_reason(&p.endpoint, reason);
             }
             keep
         });
@@ -630,7 +751,7 @@ fn run(
                     .is_some_and(|p| p.dn == nonces.0 && p.hn == nonces.1)
             });
         for _ in 0..64 {
-            let (n, source) = match control.recv_from(&mut buf) {
+            let (n, source, received) = match control.recv_from(&mut buf) {
                 Ok(x) => x,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(_) => {
@@ -677,6 +798,9 @@ fn run(
                             controls: Controls::default(),
                             switch_tab_session: None,
                             raw_capable: false,
+                            raw_wire: RawWire::default(),
+                            stats: ProtocolStats::new(),
+                            protocol_fault: None,
                             raw_barrier: 0,
                             raw_permission: None,
                             raw_grants: VecDeque::new(),
@@ -719,6 +843,7 @@ fn run(
                 p.bad_tags = p.bad_tags.saturating_add(1);
                 continue;
             };
+            p.stats.rx[Traffic::of(&buf[..n]) as usize] += 1;
             match (fields[0], fields[1], fields.len()) {
                 ("P6", "P", 5) => {
                     if !p.authenticated {
@@ -811,10 +936,7 @@ fn run(
                     p.phase = fields[10].into();
                     let mut echo = fields.clone();
                     echo[1] = "R";
-                    let _ = control.send_to(
-                        sign(&p.record.key, &echo.join("|")).as_bytes(),
-                        source.clone(),
-                    );
+                    p.send(&control, &sign(&p.record.key, &echo.join("|")));
                 }
                 ("X1", "F", 8)
                     if p.authenticated
@@ -834,9 +956,28 @@ fn run(
                 ("X1", "T", 6)
                     if p.authenticated
                         && !p.phase.is_empty()
-                        && matches!(fields[5], "submitSwitch1" | "buttonEdges1") =>
+                        && matches!(
+                            fields[5],
+                            "submitSwitch1" | "buttonEdges1" | "buttonEdges2"
+                        ) =>
                 {
-                    if fields[5] == "buttonEdges1" && !p.raw_capable {
+                    // U2 confirms runtime readiness and the live, durable PAIRED record.
+                    // For a BLE FINALIZED session it also confirms receipt of this session's proof.
+                    let ready = p.runtime_allowed(&records)
+                        && (p.record.transport != Transport::Ble
+                            || p.phase != "FINALIZED"
+                            || p.final_proof.is_some());
+                    let previous = p.protocol_mode();
+                    if !p.raw_wire.offer(fields[5], ready) {
+                        continue;
+                    }
+                    if p.raw_wire.legacy && previous != p.protocol_mode() {
+                        eprintln!(
+                            "[esp32-receiver] negotiated mode=legacy transport={:?}",
+                            p.endpoint.transport()
+                        );
+                    }
+                    if fields[5] != "submitSwitch1" && !p.raw_capable {
                         p.raw_capable = true;
                         p.controls.select_raw_buttons();
                         p.switch_tab_session = None;
@@ -845,10 +986,7 @@ fn run(
                     }
                     let mut echo = fields.clone();
                     echo[1] = "U";
-                    let _ = control.send_to(
-                        sign(&p.record.key, &echo.join("|")).as_bytes(),
-                        source.clone(),
-                    );
+                    p.send(&control, &sign(&p.record.key, &echo.join("|")));
                 }
                 ("X1", "K", 12) if p.authenticated => {
                     let acknowledged = fields[2..].join("|");
@@ -858,6 +996,20 @@ fn run(
                         .position(|(grant, _, _)| *grant == acknowledged)
                     {
                         let (_, at, allowed) = p.raw_grants[index];
+                        p.stats.grant_ack = Some(received);
+                        let sent = if p.record.transport == Transport::Ble {
+                            fields[5]
+                                .parse()
+                                .ok()
+                                .and_then(|seq| control.grant_sent_at(&p.endpoint, seq))
+                        } else {
+                            Some(at)
+                        };
+                        if let Some(rtt) =
+                            sent.and_then(|sent| received.checked_duration_since(sent))
+                        {
+                            p.stats.ack_max = p.stats.ack_max.max(rtt);
+                        }
                         p.raw_grants.drain(..=index);
                         if allowed && at.elapsed() < crate::raw_buttons::DELIVERY {
                             p.raw_permission = Some(at);
@@ -887,12 +1039,28 @@ fn run(
                     {
                         continue;
                     }
-                    let mut echo = fields.clone();
-                    echo[1] = "A";
-                    let _ = control.send_to(
-                        sign(&p.record.key, &echo.join("|")).as_bytes(),
-                        source.clone(),
-                    );
+                    let raw_event = frame.raw_event();
+                    let ack_required = if let Some(raw) = raw_event {
+                        let previous = p.protocol_mode();
+                        let Some(required) = p.raw_wire.delivery(&frame, raw) else {
+                            continue;
+                        };
+                        if previous != p.protocol_mode() {
+                            eprintln!(
+                                "[esp32-receiver] negotiated mode={} transport={:?}",
+                                p.protocol_mode(),
+                                p.endpoint.transport()
+                            );
+                        }
+                        required
+                    } else {
+                        true
+                    };
+                    if ack_required {
+                        let mut echo = fields.clone();
+                        echo[1] = "A";
+                        p.send(&control, &sign(&p.record.key, &echo.join("|")));
+                    }
                     // Switch edges participate in replay but never extend audio
                     // state freshness or the PTT control lease.
                     let switch_tab = frame.tab_transport();
@@ -901,7 +1069,7 @@ fn run(
                             runtime_step(shared, &source, RuntimeStep::IdleState);
                         }
                         p.seq = frame.seq;
-                        p.last_state = Instant::now();
+                        p.last_state = received;
                         if frame.mode == "RESETTING" {
                             p.raw.cancel();
                             p.clear_raw_work();
@@ -911,11 +1079,11 @@ fn run(
                             p.raw.desynchronized = p.raw_capable;
                         }
                     }
-                    if let Some(raw) = frame.raw_event() {
+                    if let Some(raw) = raw_event {
                         if !p.raw_capable {
                             continue;
                         }
-                        if !p.controls.replay.accept(u64::from(frame.seq)) {
+                        if ack_required && !p.controls.replay.accept(u64::from(frame.seq)) {
                             continue;
                         }
                         let allowed = runtime_allowed
@@ -924,7 +1092,7 @@ fn run(
                             && p.submit_permission(Instant::now())
                             && selected.as_deref() == Some(p.record.device.as_str());
                         let generation = p.raw.generation;
-                        let decision = p.apply_raw(&frame, raw, Instant::now(), allowed);
+                        let decision = p.apply_raw(&frame, raw, Instant::now(), received, allowed);
                         // Cancellation anywhere in a repaired batch invalidates its UI work.
                         if generation == p.raw.generation {
                             if decision.last_begin.is_some() {
@@ -1293,11 +1461,7 @@ fn run(
                     u8::from(submit_ready),
                     u8::from(permit)
                 );
-                if control
-                    .send_to(sign(&p.record.key, &g).as_bytes(), p.endpoint.clone())
-                    .is_ok()
-                    && p.raw_capable
-                {
+                if p.send(&control, &sign(&p.record.key, &g)) && p.raw_capable {
                     p.raw_grants
                         .retain(|(_, at, _)| at.elapsed() < crate::raw_buttons::DELIVERY);
                     p.raw_grants
@@ -1354,6 +1518,7 @@ fn run(
                 runtime::close_bridge(&h.bridge);
                 continue;
             }
+            p.stats.rx[Traffic::Audio as usize] += 1;
             if p.last_state.elapsed() >= Duration::from_secs(2) {
                 runtime::close_bridge(&h.bridge);
                 continue;
@@ -1373,6 +1538,7 @@ fn run(
 fn revoke_permissions(socket: &Mux, peers: &mut HashMap<String, Peer>) {
     for (id, p) in peers {
         if !p.authenticated || p.hseq >= 0xffff_ffef {
+            socket.close(&p.endpoint);
             continue;
         }
         p.hseq += 1;
@@ -1386,7 +1552,7 @@ fn revoke_permissions(socket: &Mux, peers: &mut HashMap<String, Peer>) {
             "X1|G|{id}|{}|{}|{}|{}|{press}|{segment}|0|0|0",
             p.dn, p.hn, p.hseq, p.seq
         );
-        let _ = socket.send_to(sign(&p.record.key, &base).as_bytes(), p.endpoint.clone());
+        socket.retire_with_revoke(sign(&p.record.key, &base).as_bytes(), &p.endpoint);
     }
 }
 
@@ -1495,6 +1661,12 @@ mod tests {
             began: now,
             controls: Controls::default(),
             switch_tab_session: None,
+            raw_wire: RawWire {
+                legacy: true,
+                ..RawWire::default()
+            },
+            stats: ProtocolStats::new(),
+            protocol_fault: None,
             raw_capable: false,
             raw_barrier: 0,
             raw_permission: None,
@@ -1508,6 +1680,59 @@ mod tests {
             invalid_frames: 0,
             bad_tags: 0,
         }
+    }
+
+    #[test]
+    fn optimized_offer_requires_ready_runtime_and_fallback_is_session_sticky() {
+        let mut wire = RawWire::default();
+        assert!(!wire.offer("buttonEdges2", false));
+        assert!(wire.offer("buttonEdges2", true));
+        assert!(wire.offer("buttonEdges1", true));
+        assert!(!wire.offer("buttonEdges2", true));
+        let legacy = raw_wire_frame(1, "BUTTON_STATE:0:10:0");
+        assert_eq!(
+            wire.delivery(&legacy, legacy.raw_event().unwrap()),
+            Some(true)
+        );
+        let sample = raw_wire_frame(2, "BUTTON_SAMPLE:0:510:0");
+        assert_eq!(wire.delivery(&sample, sample.raw_event().unwrap()), None);
+    }
+
+    fn raw_wire_frame(seq: u32, action: &str) -> Frame {
+        Frame {
+            seq,
+            action: action.into(),
+            ptt: false,
+            submit: false,
+            mode: "IDLE".into(),
+            press: 0,
+            segment: 0,
+            combo: 0,
+            suppress: false,
+        }
+    }
+
+    #[test]
+    fn baseline_loss_ack_loss_and_late_watermark_zero_snapshot() {
+        let mut wire = RawWire::default();
+        let mut deliver = |frame: &Frame| wire.delivery(frame, frame.raw_event().unwrap());
+        let baseline = raw_wire_frame(10, "BUTTON_BASELINE:0:100:0");
+        assert_eq!(deliver(&baseline), None);
+        assert!(wire.offer("buttonEdges2", true));
+        let edge = raw_wire_frame(11, "BUTTON_EDGE:1:120:4");
+        let idle = raw_wire_frame(12, "BUTTON_SAMPLE:0:600:0");
+        let mut deliver = |frame: &Frame| wire.delivery(frame, frame.raw_event().unwrap());
+        assert_eq!(deliver(&edge), None);
+        assert_eq!(deliver(&idle), None);
+        assert_eq!(deliver(&baseline), Some(true));
+        assert_eq!(deliver(&baseline), Some(true)); // original ACK was lost
+        let altered = raw_wire_frame(10, "BUTTON_BASELINE:0:101:0");
+        assert_eq!(deliver(&altered), None);
+        assert_eq!(deliver(&idle), Some(false));
+        assert_eq!(deliver(&idle), None);
+        assert_eq!(deliver(&edge), Some(true)); // an optional seq cannot reject a reliable gap
+        assert_eq!(deliver(&edge), Some(true));
+        assert!(!wire.offer("buttonEdges1", true));
     }
 
     #[test]
@@ -1546,7 +1771,7 @@ mod tests {
         if !peer.controls.replay.accept(u64::from(frame.seq)) {
             return crate::raw_buttons::Decision::default();
         }
-        peer.apply_raw(frame, frame.raw_event().unwrap(), now, true)
+        peer.apply_raw(frame, frame.raw_event().unwrap(), now, now, true)
     }
 
     fn raw_peer(now: Instant) -> Peer {

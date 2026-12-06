@@ -5,7 +5,9 @@ Connect each normally open button between its pin and GND. PTT uses D0/GPIO1,
 Submit uses D1/GPIO2, and Switch Tabs uses **D3/GPIO4**. All use internal pullups.
 PDM CLK is GPIO42 and DATA is GPIO41, with 16kHz mono signed16 PCM and 320 samples
 per 20ms. LED GPIO21 is active low.
-Firmware **0.9.0** adds Wi-Fi + BLE runtime transport and reports raw Submit/Switch GPIO evidence. Rust alone decides
+Firmware **0.9.1** optimizes runtime control on both Wi-Fi and BLE with matching
+desktop app **0.0.13**. Firmware 0.9.0 introduced dual transport and raw
+Submit/Switch GPIO evidence. Rust alone decides
 single/combo and short/long actions. Existing X1 PTT controls, Combo, Host permission
 lease, P8AU AES-256-GCM audio, and Security-1 provisioning remain in place.
 A valid legacy schema-1 PAIRED blob is loaded as Wi-Fi without re-pairing. New
@@ -37,7 +39,7 @@ Wi-Fi's existing modem-sleep behavior is preserved. Radio stop failure aborts
 sleep. Hardware throughput, first-frame latency and power behavior still need the
 one final manual acceptance below; a successful build is not hardware acceptance.
 
-### Build and upload 0.9.0
+### Build and upload 0.9.1
 
 From the repository root on Windows or macOS:
 
@@ -89,10 +91,10 @@ $port = 'COM_REPLACE_WITH_VERIFIED_PORT'
 Do not erase flash. Confirm this is the XIAO ESP32S3 Sense before upload; retain
 USB CDC flags, pins and existing NVS. If needed, hold BOOT while plugging in USB,
 release it, then identify the resulting port again. Verify USB logs report firmware
-0.9.0 and `AUDIO_CRYPTO_SELFTEST PASS`. No board has been flashed for this change.
+0.9.1 and `AUDIO_CRYPTO_SELFTEST PASS`.
 On macOS the equivalent CLI is `arduino-cli` with the same FQBN and a verified
-`/dev/cu.usbmodem…` port. Existing firmware downgrade cannot read schema 2; back up
-configuration and plan physical reset/re-pair rather than Erase All Flash.
+`/dev/cu.usbmodem…` port. For rollback, follow the pairing-preserving steps in
+[Storage and downgrade](TRANSPORT_PROTOCOL.md#storage-and-downgrade).
 
 ### Final manual acceptance (both desktop platforms)
 
@@ -122,9 +124,15 @@ configuration and plan physical reset/re-pair rather than Erase All Flash.
    of the three wake pins, suppressed wake press/chords, reconnect, stable release,
    600 ms Ready LED and a new working press. Observe PDM stop/clock-low behavior
    and first-frame quality. Use battery power with USB unplugged for power tests.
+7. On matching app/firmware builds, idle for 15 minutes each over Wi-Fi and BLE.
+   Check for optimized mode, at most two periodic snapshots per second, and the
+   idle budget of 12 logical control messages per second across both directions.
+   Interrupt the link during PTT and verify capture stops within the safety lease
+   and requires fresh safe input to resume. See [Runtime control modes](TRANSPORT_PROTOCOL.md#runtime-control-modes)
+   for the counters, deadlines and mixed-version behavior.
 
 The sections below preserve the detailed 0.8.0 power/raw-control documentation and
-historical acceptance records. The 0.9.0 protocol/build/migration notes above take
+historical acceptance records. The current protocol/build/migration notes above take
 precedence where the old sections describe a Wi-Fi-only runtime.
 
 A separate core-0 worker opens I2S/PDM on an eligible PTT DOWN or COMBO_RESUME

@@ -57,7 +57,10 @@ impl Frame {
             "RESETTING" => s.suppress,
             _ => false,
         };
-        if !state || (s.combo > 0 && !s.suppress) || (s.suppress && s.combo == 0) {
+        if !state
+            || (s.combo > 0 && !s.suppress)
+            || (s.suppress && s.combo == 0 && s.action != "RESET")
+        {
             return None;
         }
         let action = match s.action.as_str() {

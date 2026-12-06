@@ -19,7 +19,7 @@
 
 static const char POP[]="24681357"; // Accepted personal-use shared PoP, not device identity.
 static constexpr gpio_num_t PTT=GPIO_NUM_1, SUBMIT=GPIO_NUM_2, SWITCH_TAB=GPIO_NUM_4, LED=GPIO_NUM_21;
-static constexpr char FIRMWARE_VERSION[]="0.9.0";
+static constexpr char FIRMWARE_VERSION[]="0.9.1";
 static constexpr gpio_num_t BUTTON_PINS[]={PTT,SUBMIT,SWITCH_TAB};
 enum SavedState:uint32_t { EMPTY=0, PREPARED=1, WAIT_FINAL=2, PAIRED=3, QUARANTINED=4 };
 enum class RuntimeTransport:uint32_t {Wifi=0,Ble=1};
@@ -46,7 +46,10 @@ bool switchTabPressed=false;
 #include "tab_buttons.h"
 RawButtons rawButtons;
 ButtonDebounce pttDebounce, submitDebounce, switchDebounce;
-bool rawHost=false;
+bool rawHost=false, optimizedHost=false;
+uint8_t optimizedOffers=0;
+uint32_t resetRequestedAt=0;
+bool resetRequested=false,resetAcknowledged=false;
 struct NetEvent {int id;int reason;};
 QueueHandle_t wifiEvents;
 std::atomic<bool> wifiEventOverflow{false}, ignoreStaEvents{false};
@@ -66,11 +69,29 @@ String sign(const String &base){uint8_t tag[32];mbedtls_md_context_t ctx;mbedtls
 bool valid(const String &base,const String &tag){if(!hexString(tag,64))return false;String expected=sign(base);String t=expected.substring(expected.length()-64);uint8_t diff=0;for(int i=0;i<64;i++)diff|=tag[i]^t[i];return diff==0;}
 void revoke();
 bool runtimeTransportReady();
-bool bleSendControl(const String &packet);
-void send(const String &packet,IPAddress ip,uint16_t port){
-  if(packet.isEmpty())return;
-  if(record.transport==RuntimeTransport::Ble){if(!bleSendControl(packet))revoke();return;}
-  udp.beginPacket(ip,port);udp.print(packet);udp.endPacket();
+enum class Traffic:uint8_t { Reliable, Deadline, Snapshot, Audio };
+struct ControlStats {
+  uint32_t tx[4]={},rx[4]={},drops=0,replaced=0,retries=0,ackMax=0,sendMax=0,at=0;
+};
+ControlStats controlStats;
+bool faultReported=false;
+void runtimeFailure(const char *reason,int status=0);
+void controlSent(uint32_t ticket,uint32_t now);
+bool bleSendControl(const String &packet,Traffic kind,uint32_t ticket);
+void send(const String &packet,IPAddress ip,uint16_t port,Traffic kind=Traffic::Reliable,uint32_t ticket=0){
+  if(packet.isEmpty()){
+    if(kind==Traffic::Snapshot)++controlStats.drops;
+    else runtimeFailure("control_sign");
+    return;
+  }
+  if(record.transport==RuntimeTransport::Ble){bleSendControl(packet,kind,ticket);return;}
+  if(!udp.beginPacket(ip,port)||udp.print(packet)!=packet.length()||!udp.endPacket()){
+    if(kind==Traffic::Snapshot)++controlStats.drops;
+    else runtimeFailure("udp_send");
+    return;
+  }
+  ++controlStats.tx[(int)kind];
+  controlSent(ticket,millis());
 }
 void error(const char *code,const char *where,const char *reason){
   stage="error";lastErrorCode=code;if(eventCount==16){eventsOverflow=true;for(size_t i=1;i<16;i++)events[i-1]=events[i];eventCount=15;}
@@ -125,20 +146,34 @@ void revoke(){
   const bool bleRuntime=record.transport==RuntimeTransport::Ble;
   const bool hadSession=authenticated||hn.length();
   if(bleRuntime)clearBleQueues();
-  rawHost=false;
+  rawHost=optimizedHost=false;
+  optimizedOffers=0;
+  controlStats={};
+  faultReported=false;
   closeRuntime();
   authenticated=false;
   versionOK=false;
   hn="";
   dn=randomHex(8);
-  seq=hseq=lastAck=lastG=0;
+  seq=hseq=lastAck=lastG=lastState=0;
   if(hadSession){
     hostRetryAt=millis()+(bleRuntime?250:hostRetryMs);
     if(!bleRuntime)hostRetryMs=min((uint32_t)30000,hostRetryMs+5000);
   }
   publishAudio();
 }
+void runtimeFailure(const char *reason,int status){
+  if(!faultReported){
+    faultReported=true;
+    const uint32_t now=millis();
+    Serial.printf("[SESSION] first_fault=%s status=%d mode=%s seq=%u ack_age_ms=%u grant_age_ms=%u retries=%u drops=%u high=%u oldest_ms=%u mtu=%u\n",
+      reason,status,optimizedHost?"optimized":"legacy",seq,uint32_t(now-lastAck),
+      uint32_t(now-lastG),controlStats.retries,controlStats.drops+bleDrops,bleQueueHigh,bleOldest,runtimeMtu.load());
+  }
+  revoke();
+}
 void physicalReset(){
+  resetRequested=resetAcknowledged=false;
   revoke();stage="resetting";
   if(!resetMarker(true)||!cleanReset()){fatal=true;error("HostError","reset","persist_failed");return;}
   rebootAt=millis()+500;
@@ -243,7 +278,16 @@ void updateButtons(uint32_t now,uint8_t buttonMask){
     if(!comboAt)comboAt=now;
     comboLatched=true;
     if(now-comboAt>=5000){
-      controlMode="RESETTING";suppressSend=true;controlEvent("RESET");publishAudio();physicalReset();comboAt=0;return;
+      permitted=captureRequested=false;
+      controlMode="RESETTING";suppressSend=true;publishAudio();
+      if(optimizedHost&&runtimeTransportReady()){
+        resetRequested=true;resetRequestedAt=now;
+        clearControls();flushBleUnsentControl();
+        controlEvent("RESET");
+      }else{
+        controlEvent("RESET");physicalReset();
+      }
+      comboAt=0;return;
     }
   }else comboAt=0;
   ptt=pttDebounce.sample(now,p);submit=submitDebounce.sample(now,s);
@@ -254,7 +298,7 @@ void updateButtons(uint32_t now,uint8_t buttonMask){
     else if(sawReleased&&p&&!s&&!comboLatched)sawPressed=true;
     if(sawPressed&&!p&&!s&&!comboLatched){identified=true;stage="wifi";}
   }
-  const bool active=authenticated&&versionOK&&record.state==PAIRED&&!bleOn&&(record.transport!=RuntimeTransport::Ble||lastG);
+  const bool active=authenticated&&versionOK&&record.state==PAIRED&&!bleOn&&(record.transport!=RuntimeTransport::Ble||grantReceived);
   if(active){
     if(p&&s&&controlMode!="COMBO"&&controlMode!="FINISH_NO_SEND"){
       controlMode="COMBO";suppressSend=true;submitArmed=false;controlEvent("COMBO_BEGIN");
@@ -275,10 +319,12 @@ void updateButtons(uint32_t now,uint8_t buttonMask){
   if(ready){
     // Bit 3 reports safety inhibition, including raw PTT before debounce.
     const bool inhibited=rawPtt||comboLatched||controlMode=="RESETTING"||
-      !submitReady||!lastG||now-lastG>=1200;
+      !submitReady||!grantReceived||now-lastG>=1200;
     uint8_t mask=(ptt?1:0)|(submit?2:0)|(switchTabPressed?4:0)|(inhibited?8:0);
-    rawButtons.sample(now,mask,[](bool edge,uint32_t water,uint32_t time,uint8_t state){
-      String action=String(edge?"BUTTON_EDGE:":"BUTTON_STATE:")+String(water)+":"+String(time)+":"+String(state);
+    rawButtons.sample(now,mask,optimizedHost,[](bool edge,bool baseline,uint32_t water,uint32_t time,uint8_t state){
+      if(!edge&&!baseline&&optimizedHost&&baselinePending)return;
+      const char *type=edge?"BUTTON_EDGE:":!optimizedHost?"BUTTON_STATE:":baseline?"BUTTON_BASELINE:":"BUTTON_SAMPLE:";
+      String action=String(type)+String(water)+":"+String(time)+":"+String(state);
       controlEvent(action.c_str());
     });
   }
@@ -303,7 +349,7 @@ void updateWifi(){
   int e=event.id;
   if(e==3){startedAt=millis();stage="connecting";}
   if(e==1&&WiFi.status()==WL_CONNECTED){startedAt=millis();lastAck=0;retryMs=5000;if(record.state!=PAIRED)stage="discovering";}
-  if(e==2){revoke();Serial.printf("[SESSION] wifi_disconnected reason=%d\n",event.reason);if(bleOn&&record.tx[0])error("E08","wifi_auth",event.reason==WIFI_REASON_AUTH_FAIL?"incorrect_password":"ap_unavailable");}
+  if(e==2){runtimeFailure("wifi_disconnected",event.reason);if(bleOn&&record.tx[0])error("E08","wifi_auth",event.reason==WIFI_REASON_AUTH_FAIL?"incorrect_password":"ap_unavailable");}
   }
   if(WiFi.status()!=WL_CONNECTED){
     if(record.state==PAIRED&&millis()-lastWifiRetry>=retryMs){
@@ -322,7 +368,7 @@ void updateWifi(){
 void updateNetwork(){
   if(!runtimeTransportReady()||!record.tx[0]||fatal)return;
   uint32_t now=millis();
-  if(authenticated&&lastAck&&now-lastAck>2000){uint32_t age=now-lastAck;revoke();startedAt=now;Serial.printf("[SESSION] heartbeat_timeout ack_age_ms=%lu\n",(unsigned long)age);}
+  if(authenticated&&now-lastAck>=2000){runtimeFailure("heartbeat_timeout");startedAt=now;}
   if(!authenticated&&hn.length()&&now-startedAt>12000){revoke();startedAt=now;}
   if(!authenticated&&(!hostRetryAt||(int32_t)(now-hostRetryAt)>=0)&&now-lastBeacon>=1200){lastBeacon=now;IPAddress broadcast;if(record.transport==RuntimeTransport::Wifi)broadcast=~(uint32_t)WiFi.subnetMask()|(uint32_t)WiFi.localIP();send("P6|B|"+device+"|"+dn,broadcast,3335);}
   for(int budget=0;budget<16;budget++){
@@ -335,28 +381,55 @@ void updateNetwork(){
       if(hn.length()&&(hn!=f[4]||(record.transport==RuntimeTransport::Wifi&&ip!=hostIP)))continue;hostIP=ip;hostPort=port;hn=f[4];stage=record.state==PAIRED?"reconnecting":"authenticating";startedAt=now;send(sign("P6|P|"+device+"|"+dn+"|"+hn),hostIP,hostPort);continue;
     }
     if((record.transport==RuntimeTransport::Wifi&&ip!=hostIP)||f[4]!=hn)continue;
-    if(f[0]=="P6"&&f[1]=="A"&&count==6&&!authenticated){authenticated=true;lastAck=now;hostRetryMs=5000;hostRetryAt=0;if(!bleOn&&record.transport==RuntimeTransport::Ble)Serial.println("[BLE] runtime_authenticated");}
+    if(f[0]=="P6"&&f[1]=="A"&&count==6&&!authenticated){authenticated=true;lastAck=now;controlStats.at=now;hostRetryMs=5000;hostRetryAt=0;if(!bleOn&&record.transport==RuntimeTransport::Ble)Serial.println("[BLE] runtime_authenticated");}
     if(!authenticated)continue;
     if(f[0]=="X1"&&f[1]=="R"&&count==12&&f[5]==record.tx&&f[6]=="1"&&f[7]=="1"&&f[8]==(record.transport==RuntimeTransport::Wifi?"3335":"ble1")&&f[9]==(record.transport==RuntimeTransport::Wifi?"3333":"runtime")&&f[10]==phase()){if(!versionOK&&!bleOn&&record.transport==RuntimeTransport::Ble)Serial.println("[BLE] runtime_version_verified");versionOK=true;}
-    if(f[0]=="X1"&&f[1]=="U"&&count==7&&versionOK&&f[5]=="buttonEdges1")rawHost=true;
-    if(f[0]=="X1"&&f[1]=="A"&&count==15){controlAck(packet.substring(0,cut),now);}
+    ++controlStats.rx[(int)(f[0]=="X1"&&(f[1]=="A"||f[1]=="G")?Traffic::Deadline:Traffic::Reliable)];
+    if(f[0]=="X1"&&f[1]=="U"&&count==7&&versionOK&&!rawHost){
+      if(optimizedOffers&&optimizedOffers<=3&&f[5]=="buttonEdges2"){
+        rawHost=optimizedHost=true;
+        Serial.println("[SESSION] mode=optimized");
+      }else if(optimizedOffers==4&&f[5]=="buttonEdges1"){
+        rawHost=true;
+        Serial.println("[SESSION] mode=legacy");
+      }
+    }
+    if(f[0]=="X1"&&f[1]=="A"&&count==15){controlAck(packet.substring(0,cut),millis());}
     if(f[0]=="X1"&&f[1]=="G"&&count==13&&versionOK){
-      controlPermission(f,packet,cut,now);
+      if(!resetRequested)controlPermission(f,packet,cut,millis());
     }
   }
   if(!authenticated)return;
-  if(now-lastOnline>=400){
+  if(!optimizedHost&&!resetRequested&&now-lastOnline>=400){
     lastOnline=now;
     send(sign("P6|O|"+device+"|"+dn+"|"+hn+"|"+(bleOn?"B":record.transport==RuntimeTransport::Ble?"L":"W")),hostIP,hostPort);
+    if(!authenticated||!runtimeTransportReady())return;
     send(sign("X1|V|"+device+"|"+dn+"|"+hn+"|"+record.tx+(record.transport==RuntimeTransport::Wifi?"|1|1|3335|3333|":"|1|1|ble1|runtime|")+phase()),hostIP,hostPort);
-    if(versionOK&&!rawHost)send(sign("X1|T|"+device+"|"+dn+"|"+hn+"|buttonEdges1"),hostIP,hostPort);
-    if(record.transport==RuntimeTransport::Ble&&finalizedThisBoot&&versionOK&&bleSendControl(sign("X1|F|"+device+"|"+dn+"|"+hn+"|"+String(record.tx)+"|"+finalDn+"|"+finalHn))){
-      static uint32_t proofLogAt=0;
-      if(!proofLogAt||now-proofLogAt>=10000){proofLogAt=now;Serial.println("[BLE] final_proof_queued");}
+    if(!authenticated||!runtimeTransportReady())return;
+    if(versionOK&&!rawHost){
+      // Optimized offers are sent only in paired runtime, after an accepted grant.
+      // Old peers get buttonEdges1 after three unanswered offers.
+      if(record.state==PAIRED&&!bleOn&&grantReceived){
+        if(optimizedOffers<4)++optimizedOffers;
+        const char *capability=optimizedOffers<=3?"buttonEdges2":"buttonEdges1";
+        send(sign("X1|T|"+device+"|"+dn+"|"+hn+"|"+capability),hostIP,hostPort);
+      }
     }
+    if(record.transport==RuntimeTransport::Ble&&finalizedThisBoot&&versionOK)
+      send(sign("X1|F|"+device+"|"+dn+"|"+hn+"|"+String(record.tx)+"|"+finalDn+"|"+finalHn),hostIP,hostPort);
   }
   if(!versionOK)return;
+  now=millis();
   controlTick(now);
+  if(authenticated&&now-controlStats.at>=10000){
+    static uint32_t lastAudioSent=0;
+    uint32_t audioSent;
+    portENTER_CRITICAL(&audioMux);audioSent=audioMetrics.sent;portEXIT_CRITICAL(&audioMux);
+    if(record.transport==RuntimeTransport::Wifi)controlStats.tx[(int)Traffic::Audio]=audioSent-lastAudioSent;
+    lastAudioSent=audioSent;
+    logRuntimeStats(now);
+    controlStats={};controlStats.at=now;
+  }
 }
 #include "power_saving.h"
 void setup(){
@@ -404,9 +477,11 @@ void loop(){
     const uint8_t buttonMask=readButtonMask();
     if(!sleepPreparing){
       updatePowerInput(sampledAt,buttonMask);
-      if(!runtimeInputInhibited||armAfterWake(sampledAt,buttonMask))updateButtons(sampledAt,buttonMask);
+      if(!resetRequested&&(!runtimeInputInhibited||armAfterWake(sampledAt,buttonMask)))updateButtons(sampledAt,buttonMask);
       if(!fatal){serviceRuntimeBle();updateWifi();updateNetwork();serviceRuntimeBle();}
-      updatePowerIdle(millis());
+      if(resetRequested){
+        if(resetAcknowledged||!authenticated||millis()-resetRequestedAt>=1200)physicalReset();
+      }else updatePowerIdle(millis());
     }
     AudioMetrics metrics;portENTER_CRITICAL(&audioMux);metrics=audioMetrics;portEXIT_CRITICAL(&audioMux);
     if(metrics.exhausted){revoke();portENTER_CRITICAL(&audioMux);audioMetrics.exhausted=false;portEXIT_CRITICAL(&audioMux);}

@@ -254,7 +254,7 @@ impl RuntimeLink {
                         queue.push(2, n.value);
                     }
                 }
-                queue.fail();
+                queue.fail(super::NotificationFault::Disconnected);
             }));
             let mut control = None;
             let mut audio = None;
@@ -304,7 +304,7 @@ impl RuntimeLink {
         // CoreBluetooth owns MTU/PHY negotiation; never force a hypothetical 247-byte MTU.
         Ok(self.peripheral.mtu().saturating_sub(3) as usize)
     }
-    pub fn receive(&self) -> Result<Option<(u8, Vec<u8>)>, String> {
+    pub fn receive(&self) -> Result<Option<super::ReceivedFragment>, String> {
         if self.status_at.get().elapsed() >= Duration::from_millis(100) {
             self.status_at.set(std::time::Instant::now());
             let connected = runtime()?.block_on(async {
@@ -353,16 +353,16 @@ impl RuntimeWriter {
     pub fn payload(&self) -> Result<usize, String> {
         Ok(self.peripheral.mtu().saturating_sub(3) as usize)
     }
-    pub fn write(&self, p: &[u8]) -> Result<(), String> {
+    pub fn write(&self, p: &[u8], timeout: Duration) -> Result<(), String> {
         runtime()?.block_on(async {
             tokio::time::timeout(
-                Duration::from_millis(500),
+                timeout,
                 self.peripheral
                     .write(&self.write, p, WriteType::WithResponse),
             )
             .await
             .map_err(|_| "ble_runtime_write_timeout".to_owned())?
-            .map_err(|_| "ble_runtime_write_failed".into())
+            .map_err(|error| format!("ble_runtime_write_failed: {error}"))
         })
     }
 }
