@@ -232,9 +232,19 @@ pub fn prepare_route(app: &AppHandle, tab: usize, generation: usize) -> bool {
         return l.identity == live.identity
             && l.tab == tab
             && l.generation == generation
-            && l.applied;
+            && l.applied
+            && h.bridge.lock().is_ok_and(|b| b.ready());
     }
     let identity = live.identity.clone();
+    let label = {
+        let Ok(b) = h.bridge.lock() else {
+            return false;
+        };
+        if !b.ready() || (cfg!(target_os = "macos") && b.route_label.is_none()) {
+            return false;
+        }
+        b.route_label.clone()
+    };
     let route = uuid::Uuid::new_v4().to_string();
     h.runtime.lease = Some(Lease {
         identity,
@@ -249,9 +259,9 @@ pub fn prepare_route(app: &AppHandle, tab: usize, generation: usize) -> bool {
     drop(h);
     if let Some(w) = crate::get_tab_webview(app, tab) {
         let encoded = serde_json::to_string(&route).unwrap();
-        let macos = cfg!(target_os = "macos");
+        let label = serde_json::to_string(&label).unwrap();
         if w.eval(&format!(
-            "window.__GPT_WRAPPER_MIC_ROUTE__?.installDictationLease({encoded}, {macos});"
+            "window.__GPT_WRAPPER_MIC_ROUTE__?.installDictationLease({encoded}, {label});"
         ))
         .is_ok()
         {
@@ -280,6 +290,7 @@ pub fn route_ready(app: &AppHandle, tab: usize) -> Option<bool> {
     let h = state.host.lock().ok()?;
     h.runtime.lease.as_ref().filter(|l| l.tab == tab).map(|l| {
         l.applied
+            && h.bridge.lock().is_ok_and(|b| b.ready())
             && !h.runtime.cancelled
             && super::workstation::ready()
             && h.runtime

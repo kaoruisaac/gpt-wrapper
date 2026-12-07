@@ -1,10 +1,12 @@
-//! P8AU and a bounded, fail-closed WASAPI bridge. No PCM is persisted or logged.
+//! P8AU and a bounded, fail-closed WASAPI/CoreAudio bridge. No PCM is persisted or logged.
 use super::{control::Replay, wire::unhex};
 use aes_gcm::{
     aead::{Aead, Payload},
     Aes256Gcm, KeyInit, Nonce,
 };
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(windows)]
+use cpal::traits::HostTrait;
+use cpal::traits::{DeviceTrait, StreamTrait};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use std::{
@@ -85,6 +87,7 @@ impl Codec {
 }
 pub struct Bridge {
     pub status: String,
+    pub route_label: Option<String>,
     pub recheck: bool,
     pub token: String,
     pub segment: u32,
@@ -112,6 +115,7 @@ impl Default for Bridge {
     fn default() -> Self {
         Self {
             status: "Starting".into(),
+            route_label: None,
             recheck: false,
             token: String::new(),
             segment: 0,
@@ -139,7 +143,9 @@ impl Default for Bridge {
 }
 impl Bridge {
     pub fn ready(&self) -> bool {
-        self.status == "Ready" && self.callback_at.elapsed() < Duration::from_millis(500)
+        !self.recheck
+            && self.status == "Ready"
+            && self.callback_at.elapsed() < Duration::from_millis(500)
     }
     pub fn clear(&mut self) {
         self.queue.clear();
@@ -250,7 +256,9 @@ impl Bridge {
 }
 pub fn start(shared: Arc<Mutex<Bridge>>, stop: Arc<AtomicBool>) {
     thread::spawn(move || {
-        let mut stream = None;
+        let mut stream: Option<(cpal::Stream, Option<String>)> = None;
+        let mut checked = Instant::now();
+        let mut opened = Instant::now();
         let mut retry = true;
         let mut logged = Instant::now();
         let mut last_valid = 0;
@@ -259,11 +267,13 @@ pub fn start(shared: Arc<Mutex<Bridge>>, stop: Arc<AtomicBool>) {
                 retry |= std::mem::take(&mut b.recheck);
             }
             if retry {
+                opened = Instant::now();
                 retry = false;
                 stream = None;
                 if let Ok(mut b) = shared.lock() {
                     b.close();
                     b.status = "Starting".into();
+                    b.route_label = None;
                 }
                 match open(shared.clone()) {
                     Ok(s) => stream = Some(s),
@@ -275,9 +285,30 @@ pub fn start(shared: Arc<Mutex<Bridge>>, stop: Arc<AtomicBool>) {
                     }
                 }
             }
+            if checked.elapsed() >= Duration::from_secs(1) {
+                checked = Instant::now();
+                #[cfg(target_os = "macos")]
+                if stream.as_ref().is_some_and(|(_, identity)| {
+                    identity.as_deref().is_some_and(|id| {
+                        let label = shared.lock().ok().and_then(|b| b.route_label.clone());
+                        label
+                            .as_deref()
+                            .is_none_or(|label| !super::macos_audio::still_present(id, label))
+                    })
+                }) {
+                    stream = None;
+                    if let Ok(mut b) = shared.lock() {
+                        b.close();
+                        b.route_label = None;
+                        b.status = "Unavailable: endpoint_changed".into();
+                    }
+                }
+            }
             if stream.is_some() {
                 if let Ok(mut b) = shared.lock() {
-                    if b.status == "Ready" && b.callback_at.elapsed() > Duration::from_millis(500) {
+                    if (b.status == "Ready" && b.callback_at.elapsed() > Duration::from_millis(500))
+                        || (b.status == "Starting" && opened.elapsed() > Duration::from_secs(2))
+                    {
                         b.close();
                         b.status = "Unavailable: callback_stalled".into();
                     }
@@ -311,30 +342,44 @@ fn cable_device(name: &str, direction: &str) -> bool {
     name.starts_with(&format!("CABLE {direction} (")) && name.contains("VB-Audio")
 }
 
-#[cfg(target_os = "macos")]
-fn cable_device(name: &str, _direction: &str) -> bool {
-    // The Core Audio device exposes input and output on the same device.
-    name.eq_ignore_ascii_case("VB-Cable")
+// Count both inventories before diagnosing absence; a broken half-install is an error.
+#[cfg(any(windows, test))]
+fn validate_cable_counts(outputs: usize, inputs: usize) -> Result<(), &'static str> {
+    match (outputs, inputs) {
+        (0, 0) => Err("cable_missing"),
+        (0, _) => Err("cable_input_missing"),
+        (_, 0) => Err("cable_output_missing"),
+        (1, 1) => Ok(()),
+        _ => Err("cable_ambiguous"),
+    }
 }
 
-fn open(shared: Arc<Mutex<Bridge>>) -> Result<cpal::Stream, &'static str> {
+fn open(shared: Arc<Mutex<Bridge>>) -> Result<(cpal::Stream, Option<String>), &'static str> {
     let host = cpal::default_host();
-    let mut outputs = host
-        .output_devices()
-        .map_err(|_| "enumeration_failed")?
-        .filter(|d| d.name().is_ok_and(|name| cable_device(&name, "Input")));
-    let device = outputs.next().ok_or("cable_input_missing")?;
-    if outputs.next().is_some() {
-        return Err("cable_input_ambiguous");
-    }
-    let inputs = host
-        .input_devices()
-        .map_err(|_| "enumeration_failed")?
-        .filter(|d| d.name().is_ok_and(|name| cable_device(&name, "Output")))
-        .count();
-    if inputs != 1 {
-        return Err("cable_output_missing_or_ambiguous");
-    }
+    #[cfg(windows)]
+    let (device, capture_label, identity) = {
+        let mut outputs = Vec::new();
+        for d in host.output_devices().map_err(|_| "enumeration_failed")? {
+            let name = d.name().map_err(|_| "enumeration_failed")?;
+            if cable_device(&name, "Input") {
+                outputs.push(d);
+            }
+        }
+        let mut inputs = 0;
+        for d in host.input_devices().map_err(|_| "enumeration_failed")? {
+            let name = d.name().map_err(|_| "enumeration_failed")?;
+            if cable_device(&name, "Output") {
+                inputs += 1;
+            }
+        }
+        validate_cable_counts(outputs.len(), inputs)?;
+        (outputs.remove(0), None::<String>, None::<String>)
+    };
+    #[cfg(target_os = "macos")]
+    let (device, capture_label, identity) = {
+        let endpoint = super::macos_audio::select(&host)?;
+        (endpoint.device, endpoint.capture_label, endpoint.identity)
+    };
     let supported = device
         .supported_output_configs()
         .map_err(|_| "format_failed")?
@@ -403,19 +448,52 @@ fn open(shared: Arc<Mutex<Bridge>>) -> Result<cpal::Stream, &'static str> {
             )
             .map_err(|_| "output_open_failed")
     }
+    let shared_label = shared.clone();
     let stream = match format {
         cpal::SampleFormat::F32 => build::<f32>(&device, &config, shared, channels),
         cpal::SampleFormat::I16 => build::<i16>(&device, &config, shared, channels),
         cpal::SampleFormat::U16 => build::<u16>(&device, &config, shared, channels),
         _ => Err("format_unsupported"),
     }?;
+    shared_label
+        .lock()
+        .map_err(|_| "worker_failed")?
+        .route_label = capture_label;
     stream.play().map_err(|_| "output_start_failed")?;
-    Ok(stream)
+    Ok((stream, identity))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cable_inventory_distinguishes_absence_from_broken_install() {
+        assert_eq!(validate_cable_counts(0, 0), Err("cable_missing"));
+        assert_eq!(validate_cable_counts(0, 1), Err("cable_input_missing"));
+        assert_eq!(validate_cable_counts(1, 0), Err("cable_output_missing"));
+        assert_eq!(validate_cable_counts(1, 1), Ok(()));
+        for (outputs, inputs) in [(2, 1), (1, 2), (2, 2)] {
+            assert_eq!(
+                validate_cable_counts(outputs, inputs),
+                Err("cable_ambiguous")
+            );
+        }
+    }
+    #[test]
+    fn ready_requires_callback_and_no_pending_recheck() {
+        let mut b = Bridge::default();
+        assert!(!b.ready());
+        b.status = "Ready".into();
+        assert!(b.ready());
+        b.recheck = true;
+        assert!(!b.ready());
+        b.recheck = false;
+        b.callback_at = Instant::now() - Duration::from_secs(1);
+        assert!(!b.ready());
+        b.status = "Unavailable: unknown".into();
+        b.callback_at = Instant::now();
+        assert!(!b.ready());
+    }
     #[test]
     fn prototype_packet_and_bad_tag_cannot_poison_replay() {
         let f: serde_json::Value =
@@ -449,6 +527,7 @@ mod tests {
         assert!(c.decode(&packet, 1).is_none());
     }
     #[test]
+    #[cfg(windows)]
     #[ignore = "Opens actual Windows CABLE playback with silence; requires installed driver and unlocked workstation"]
     fn real_windows_bridge_probe() {
         let stop = Arc::new(AtomicBool::new(false));

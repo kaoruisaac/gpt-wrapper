@@ -1734,12 +1734,14 @@ dependencies = [
 
 [[package]]
 name = "gpt-wrapper"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "aes",
  "aes-gcm",
  "block2",
  "btleplug",
+ "core-foundation",
+ "coreaudio-sys",
  "cpal",
  "ctr",
  "futures-util",

@@ -4,6 +4,9 @@ mod ble_frame;
 mod control;
 mod host;
 mod lifecycle;
+#[cfg(target_os = "macos")]
+#[path = "platform/macos/audio.rs"]
+mod macos_audio;
 pub mod runtime;
 mod store;
 mod transport;
@@ -40,6 +43,7 @@ pub struct Snapshot {
     revision: u64,
     receiver: String,
     audio: String,
+    audio_bridge: crate::audio_bridge::AudioBridge,
     selected_id: Option<String>,
     devices: Vec<Value>,
     wizard: Option<Wizard>,
@@ -401,6 +405,27 @@ impl Engine {
     }
     fn snapshot(&self) -> Snapshot {
         let h = self.host.lock().ok();
+        // Read raw and structured state under the same bridge lock.
+        let (audio, audio_bridge) = h
+            .as_ref()
+            .and_then(|h| {
+                h.bridge.lock().ok().map(|b| {
+                    (
+                        b.status.clone(),
+                        crate::audio_bridge::AudioBridge::current(&b.status, b.ready(), b.recheck),
+                    )
+                })
+            })
+            .unwrap_or_else(|| {
+                (
+                    "Unavailable: worker_failed".into(),
+                    crate::audio_bridge::AudioBridge::current(
+                        "Unavailable: worker_failed",
+                        false,
+                        false,
+                    ),
+                )
+            });
         let mut devices = Vec::new();
         for r in self.store.data.pairs.values() {
             let online = h
@@ -433,10 +458,8 @@ impl Engine {
                     .and_then(|h| h.error.clone())
                     .unwrap_or("Starting".into())
             },
-            audio: h
-                .as_ref()
-                .and_then(|h| h.bridge.lock().ok().map(|b| b.status.clone()))
-                .unwrap_or("Unavailable: worker_failed".into()),
+            audio,
+            audio_bridge,
             selected_id: self.store.data.selected.clone(),
             devices,
             wizard: self.wizard.clone().map(|mut wizard| {
@@ -571,6 +594,8 @@ impl Engine {
                 h.runtime.invalidate += 1;
                 let mut b = h.bridge.lock().map_err(|_| "audio_lock")?;
                 b.close();
+                b.status = "Starting".into();
+                b.route_label = None;
                 b.recheck = true;
             }
             "retry_receiver" => {

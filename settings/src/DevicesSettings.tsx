@@ -1,5 +1,7 @@
 import { createSignal, onCleanup, onMount, For, Show } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
+import { audioBridgeView, copyBrew, type AudioBridge } from "./audioBridge";
+import AudioBridgePanel from "./AudioBridgePanel";
 import "./DevicesSettings.css";
 
 type Stage = "search" | "securing" | "identify" | "transport" | "waiting_runtime" | "wifi" | "connecting" | "discovering" | "authenticating" | "preparing" | "committing" | "waiting_wifi_only" | "done" | "canceling" | "canceled" | "error" | "requires_reset";
@@ -9,7 +11,7 @@ type Device = { transport: "wifi" | "ble"; gatt?: string; id: string; name: stri
 type DeviceError = { code: string; stage: string; reason: string; retryAction: string; needsPhysicalReset: boolean };
 type BleProgress = { stage: string; attempts: number; elapsedMs: number; lastError?: string };
 type Wizard = { bleProgress?: BleProgress; bleRuntime: boolean; transport: "wifi" | "ble"; id: string; revision: number; targetId?: string; stage: Stage; targets: Target[]; networks: Network[]; error?: DeviceError; needsPhysicalReset: boolean };
-type Snapshot = { revision: number; receiver: string; audio: string; selectedId?: string; devices: Device[]; wizard?: Wizard; error?: string };
+type Snapshot = { revision: number; receiver: string; audio: string; audioBridge?: AudioBridge; selectedId?: string; devices: Device[]; wizard?: Wizard; error?: string };
 type Confirm = { title: string; description: string; confirmLabel: string; danger?: boolean; action: () => void };
 
 const stepNames = ["BLE 搜尋", "實體確認", "連線方式", "Host 驗證", "配對完成"];
@@ -74,6 +76,10 @@ function progressState(stage: Stage, index: number, error?: DeviceError): "done"
 export default function DevicesSettings() {
   const [snapshot, setSnapshot] = createSignal<Snapshot>();
   const [busy, setBusy] = createSignal(false);
+  const [audioPending, setAudioPending] = createSignal(false);
+  const [audioFailed, setAudioFailed] = createSignal(false);
+  const [copyMessage, setCopyMessage] = createSignal("");
+  const bridge = () => audioBridgeView(snapshot()?.audioBridge, audioPending(), audioFailed());
   const [opening, setOpening] = createSignal(false);
   const [message, setMessage] = createSignal("");
   const [chosenTarget, setChosenTarget] = createSignal("");
@@ -84,19 +90,20 @@ export default function DevicesSettings() {
   const [consent, setConsent] = createSignal(false);
   const [readConsent, setReadConsent] = createSignal(false);
   const [confirm, setConfirm] = createSignal<Confirm | null>(null);
-  let mounted = true, polling = false;
+  let mounted = true, polling = false, requestEpoch = 0;
   const wizard = () => snapshot()?.wizard;
-  const isAudioReady = () => snapshot()?.audio === "Ready";
+  const isAudioReady = () => bridge().status === "ready";
   const isReceiverReady = () => snapshot()?.receiver === "Ready";
   const isOpen = () => !!wizard() && wizard()?.stage !== "canceled";
   // Platforms without an ESP32 backend report unsupported_platform and
   // the page must not offer pairing, receiver retries or fake device states.
-  const unsupported = () => snapshot()?.receiver === "unsupported_platform";
+  const unsupported = () => snapshot()?.receiver === "unsupported_platform" || snapshot()?.audioBridge?.platform === "unsupported";
   const refresh = async () => {
     if (polling || busy()) return;
     polling = true;
-    try { const next = await invoke<Snapshot>("devices_snapshot"); if (mounted) setSnapshot(next); }
-    catch (error) { if (mounted) setMessage(String(error)); }
+    const epoch = requestEpoch;
+    try { const next = await invoke<Snapshot>("devices_snapshot"); if (mounted && epoch === requestEpoch) { setSnapshot(next); setAudioFailed(!next.audioBridge); } }
+    catch (error) { if (mounted && epoch === requestEpoch) { setMessage(String(error)); setAudioFailed(true); } }
     finally { polling = false; }
   };
   onMount(() => {
@@ -116,20 +123,23 @@ export default function DevicesSettings() {
   });
   const act = async (op: string, args: Record<string, unknown> = {}): Promise<Snapshot | undefined> => {
     if (busy() || !snapshot()) return;
+    requestEpoch += 1;
     setBusy(true); setMessage("");
+    if (op === "recheck_audio") { setAudioPending(true); setAudioFailed(false); setCopyMessage(""); }
     try {
       const next = await invoke<Snapshot>("devices_action", {
         action: { op, args, wizardId: wizard()?.id ?? null, expectedRevision: snapshot()!.revision },
       });
-      if (mounted) setSnapshot(next);
+      if (mounted) { setSnapshot(next); setAudioFailed(!next.audioBridge); }
       if (op === "choose" || op === "add") setTransport("ble");
       if (["cancel", "retry", "add", "later", "reset_done"].includes(op)) {
         setPassword(""); setConsent(false); setReadConsent(false); setNetwork(""); setSsid(""); setChosenTarget("");
       }
       return next;
     } catch (error) {
+      if (op === "recheck_audio") setAudioFailed(true);
       if (mounted) setMessage(errorText(String(error)));
-    } finally { setBusy(false); void refresh(); }
+    } finally { setAudioPending(false); setBusy(false); void refresh(); }
   };
   const addDevice = async () => {
     setChosenTarget(""); setOpening(true);
@@ -186,7 +196,7 @@ export default function DevicesSettings() {
     </header>
     <div class="devices-callout warning" role="status">
       <strong>此平台尚未支援 ESP32 裝置（unsupported_platform）。</strong>
-      macOS 版目前不會掃描藍牙、配置 Wi-Fi、接收裝置音訊或建立配對資料。請使用鍵盤快捷鍵進行 PTT 聽寫與送出；ESP32 支援將於後續版本提供。
+      請使用鍵盤快捷鍵進行 PTT 聽寫與送出。
     </div>
   </div>;
 
@@ -260,22 +270,12 @@ export default function DevicesSettings() {
     </Show>
     <p class="devices-section-foot">更換連線方式 需要在 ESP32 上同時長按 PTT＋Submit 5 秒，重新啟動 BLE 安全設定，再選擇連線方式。</p>
 
-    <div class="devices-section-title"><h2>Audio Bridge</h2><small>VB-CABLE · 由使用者自行安裝</small></div>
-    <section class="devices-card devices-bridge">
-      <div class="devices-bridge-head">
-        <div><h3>VB-CABLE</h3><p class="devices-sub">ESP32 PTT 聽寫使用此音源；一般麥克風與 Voice Mode 保留原有設定。</p></div>
-        <span class="devices-badge" classList={{ ok: isAudioReady(), warn: !isAudioReady() }}>● {isAudioReady() ? "Audio Ready" : "Audio Error"}</span>
-      </div>
-      <div class="devices-bridge-content">
-        <div><b>{isAudioReady() ? "虛擬麥克風已安裝並可使用" : "音訊橋接未就緒：" + (snapshot()?.audio ?? "檢查中")}</b><p class="devices-sub">固定 +12 dB Gain＋Limiter · Jitter Buffer 自動管理</p></div>
-        <div class="devices-inline-actions">
-          <button class="devices-btn" disabled={busy()} onClick={() => void act("recheck_audio")}>重新檢查</button>
-          <a class="devices-btn" href="https://vb-audio.com/Cable/" target="_blank" rel="noopener noreferrer">官方下載頁 ↗</a>
-        </div>
-      </div>
-      <Show when={!isAudioReady()}><p class="devices-section-foot">Audio 未就緒只停用 ESP32 聽寫；已驗證裝置的獨立 Submit 仍可使用。</p></Show>
-    </section>
-    <p class="devices-note">BLE Security-1 使用此原型專案的共用 PoP；此設定不提供量產級防冒名保證。若韌體或配對資料故障，請使用 USB / Arduino 修復相容韌體（保留 NVS，勿執行 Erase All Flash），必要時再雙鍵重置重新配對。解除安裝與忘記裝置不會清除 ESP32 端設定或 VB-CABLE。</p>
+    <AudioBridgePanel view={bridge()} copyMessage={copyMessage()}
+      retryDisabled={busy() || audioPending() || bridge().status === "checking" && !!snapshot() && !audioFailed()}
+      onRetry={() => snapshot() ? void act("recheck_audio") : void refresh()}
+      onDownload={() => void invoke("open_audio_bridge_download", { url: bridge().url }).catch(() => setMessage("無法開啟官方下載頁，請稍後重試。"))}
+      onCopy={async () => setCopyMessage(await copyBrew(text => navigator.clipboard.writeText(text)))} />
+    <p class="devices-note">BLE Security-1 使用此原型專案的共用 PoP；此設定不提供量產級防冒名保證。若韌體或配對資料故障，請使用 USB / Arduino 修復相容韌體（保留 NVS，勿執行 Erase All Flash），必要時再雙鍵重置重新配對。{bridge().footer}</p>
 
     <Show when={opening() && !isOpen()}><div class="devices-overlay" role="status"><div class="devices-modal devices-loading-modal">正在搜尋附近的 ESP32，請確認裝置正在 BLE 配網模式…</div></div></Show>
     <Show when={isOpen()}>
@@ -340,7 +340,7 @@ export default function DevicesSettings() {
             </Show>
             <Show when={wizard()?.stage === "done"}>
               <div class="devices-success"><div class="devices-success-symbol">✓</div><h3>ESP32 配對完成</h3><p class="devices-sub">雙端 COMMIT、正式連線與 Host 證據已確認，現在可選擇是否啟用。</p></div>
-              <div class="devices-callout" classList={{ warning: !isAudioReady() }}>{isAudioReady() ? "Audio Ready。選定啟用並驗證 Host 後即可使用 ESP32 PTT。" : "已配對，但 VB-CABLE 尚未就緒；可以稍後啟用，修復音訊前不會收音。"}</div>
+              <div class="devices-callout" classList={{ warning: !isAudioReady() }}>{bridge().pairing}</div>
             </Show>
           </div>
           <footer class="devices-modal-footer">

@@ -1,6 +1,6 @@
 [package]
 name = "gpt-wrapper"
-version = "0.0.13"
+version = "0.0.14"
 description = "Tauri wrapper for push-to-talk ChatGPT Web dictation"
 edition = "2021"
 
@@ -61,6 +61,8 @@ features = [
 # macOS native adapter: WKWebView bridge/navigation/input and AppKit windows.
 # Versions match the objc2 stack already used by tao/wry/muda.
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+coreaudio-sys = "0.2.16"
 btleplug = "=0.13.5"
 futures-util = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }

@@ -332,20 +332,20 @@ const audio = () => ({ audio: { noiseSuppression: true, echoCancellation: false,
   await leaseTab.mediaDevices.getUserMedia({ audio: true });
   assert.equal(leaseTab.calls.at(-1).audio.deviceId.exact, "B", "preference restored without a global policy change");
 
-  const macLease = harness("claude.ai");
-  macLease.window.__GPT_WRAPPER_MIC_ROUTE__.configure(B, 1);
-  const macCable = { kind: "audioinput", deviceId: "mac-cable", label: "VB-Cable" };
-  macLease.setInputs([macCable, { ...macCable, deviceId: "default" },
-    { ...macCable, deviceId: "other", label: "VB-Cable Monitor" }]);
-  await macLease.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, true);
-  assert.equal(macLease.messages.at(-1).event, "applied");
-  macLease.click("口述輸入");
-  await macLease.mediaDevices.getUserMedia({ audio: true });
-  assert.equal(macLease.calls.at(-1).audio.deviceId.exact, "mac-cable");
-  macLease.window.__GPT_WRAPPER_MIC_ROUTE__.revokeDictationLease(leaseId);
-  macLease.setInputs([macCable, { ...macCable, deviceId: "duplicate" }]);
-  await macLease.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, true);
-  assert.equal(macLease.messages.at(-1).event, "failed");
+  const claudeMacLease = harness("claude.ai");
+  claudeMacLease.window.__GPT_WRAPPER_MIC_ROUTE__.configure(B, 1);
+  const macCable = { kind: "audioinput", deviceId: "mac-cable", label: "BlackHole 2ch" };
+  claudeMacLease.setInputs([macCable, { ...macCable, deviceId: "default" },
+    { ...macCable, deviceId: "other", label: "BlackHole 2ch Monitor" }]);
+  await claudeMacLease.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, "BlackHole 2ch");
+  assert.equal(claudeMacLease.messages.at(-1).event, "applied");
+  claudeMacLease.click("口述輸入");
+  await claudeMacLease.mediaDevices.getUserMedia({ audio: true });
+  assert.equal(claudeMacLease.calls.at(-1).audio.deviceId.exact, "mac-cable");
+  claudeMacLease.window.__GPT_WRAPPER_MIC_ROUTE__.revokeDictationLease(leaseId);
+  claudeMacLease.setInputs([macCable, { ...macCable, deviceId: "duplicate" }]);
+  await claudeMacLease.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, "BlackHole 2ch");
+  assert.equal(claudeMacLease.messages.at(-1).event, "failed");
 
   const lateLease = harness();
   lateLease.window.__GPT_WRAPPER_MIC_ROUTE__.configure(B, 1);
@@ -365,6 +365,53 @@ const audio = () => ({ audio: { noiseSuppression: true, echoCancellation: false,
   await absentCable.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId);
   assert.equal(absentCable.calls.length, 0);
   assert(absentCable.messages.some(m => m.kind === "gpt-wrapper-device-route" && m.event === "failed"));
+
+  // macOS: the host passes the exact label of the UID-verified BlackHole
+  // endpoint. Only that one input may be leased; CABLE/hardware never match.
+  const macLease = harness();
+  macLease.window.__GPT_WRAPPER_MIC_ROUTE__.configure(B, 1);
+  macLease.setInputs([
+    { kind: "audioinput", deviceId: "builtin", label: "MacBook Pro Microphone" },
+    { kind: "audioinput", deviceId: "cable", label: "CABLE Output (VB-Audio Virtual Cable)" },
+    { kind: "audioinput", deviceId: "origin-blackhole", label: "BlackHole 2ch" },
+  ]);
+  await macLease.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, "BlackHole 2ch");
+  assert.equal(macLease.messages.at(-1).event, "applied");
+  macLease.click("聽寫");
+  await macLease.mediaDevices.getUserMedia({ audio: true });
+  assert.equal(macLease.calls.at(-1).audio.deviceId.exact, "origin-blackhole");
+  assert(macLease.messages.some(m => m.kind === "gpt-wrapper-device-route" && m.event === "captureVerified"));
+  // WebKit silently returning the hardware mic is rejected, not accepted.
+  const macMismatch = harness();
+  macMismatch.window.__GPT_WRAPPER_MIC_ROUTE__.configure(B, 1);
+  macMismatch.setInputs([{ kind: "audioinput", deviceId: "origin-blackhole", label: "BlackHole 2ch" }]);
+  await macMismatch.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, "BlackHole 2ch");
+  macMismatch.click("聽寫");
+  macMismatch.forceTrack("builtin");
+  await assert.rejects(macMismatch.mediaDevices.getUserMedia({ audio: true }), { name: "NotReadableError" });
+  assert.equal(macMismatch.tracks.at(-1).stopped, true);
+  assert(!macMismatch.messages.some(m => m.kind === "gpt-wrapper-device-route" && m.event === "captureVerified"));
+  // Hidden labels (no capture grant yet), duplicates and a CABLE-only Mac all fail closed.
+  for (const inputs of [
+    [{ kind: "audioinput", deviceId: "x1", label: "" }, { kind: "audioinput", deviceId: "x2", label: "" }],
+    [{ kind: "audioinput", deviceId: "b1", label: "BlackHole 2ch" }, { kind: "audioinput", deviceId: "b2", label: "BlackHole 2ch" }],
+    [{ kind: "audioinput", deviceId: "cable", label: "CABLE Output (VB-Audio Virtual Cable)" }],
+  ]) {
+    const tab = harness();
+    tab.window.__GPT_WRAPPER_MIC_ROUTE__.configure(B, 1);
+    tab.setInputs(inputs);
+    await tab.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, "BlackHole 2ch");
+    assert.equal(tab.calls.length, 0, "no capture is opened to discover labels");
+    assert.equal(tab.messages.filter(m => m.kind === "gpt-wrapper-device-route").at(-1).event, "failed");
+  }
+  // A malformed label never installs a lease.
+  const badLabel = harness();
+  badLabel.window.__GPT_WRAPPER_MIC_ROUTE__.configure(B, 1);
+  await badLabel.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, 42);
+  assert.equal(badLabel.messages.filter(m => m.kind === "gpt-wrapper-device-route").length, 0);
+  badLabel.click("聽寫");
+  await badLabel.mediaDevices.getUserMedia({ audio: true });
+  assert.equal(badLabel.calls.at(-1).audio.deviceId.exact, "B");
 
   console.log("Microphone routing tests passed: multiple tabs, native Default, dual-stream Voice, retries, mismatch, bounded tickets, preference changes and stale requests.");
 })().catch(error => { console.error(error); process.exitCode = 1; });

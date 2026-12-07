@@ -105,3 +105,8 @@
 /* The Devices layout is intentionally wider than other Settings panels. */
 .panel.devices-panel { max-width: 965px; }
 .devices-loading-modal { width: min(430px, 100%); padding: 30px; text-align: center; font-weight: 600; color: #4d6960; line-height: 1.7; }
+.devices-brew { margin-top: 16px; font-size: 13px; }
+.devices-brew code { display: block; user-select: text; white-space: pre-wrap; overflow-wrap: anywhere; margin: 10px 0; }
+.devices-audio-reason { overflow-wrap: anywhere; }
+.devices-bridge-head { flex-wrap: wrap; }
+.devices-bridge-content > div { min-width: 0; }

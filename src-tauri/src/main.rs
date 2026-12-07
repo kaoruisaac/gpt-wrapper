@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio_bridge;
 mod background_project_switcher;
 // Debug-build-only local verification harness (never compiled into release).
 #[cfg(debug_assertions)]
@@ -1729,6 +1730,16 @@ fn link_tab_spec(provider: Provider, link_uri: &str) -> Result<TabSpec, String> 
 // Only web links are sent outside the app. Never pass arbitrary URL schemes to the OS.
 fn external_link_url(link_uri: &str) -> Result<url::Url, String> {
     project_settings::valid_url(link_uri)
+}
+
+#[tauri::command]
+fn open_audio_bridge_download(webview: Webview, url: String) -> Result<(), String> {
+    ensure_settings_webview(&webview)?;
+    if !audio_bridge::official_url(&url) {
+        return Err("unsupported_download_url".into());
+    }
+    platform::open_in_system_browser(external_link_url(&url)?, 0);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4535,6 +4546,7 @@ fn main() {
         ))
         .invoke_handler(tauri::generate_handler![
             devices::devices_snapshot,
+            open_audio_bridge_download,
             devices::devices_action,
             devices::devices_wifi,
             get_tabs,
