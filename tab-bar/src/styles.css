@@ -271,3 +271,22 @@ body,
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.gpt-wrapper-esp32-indicator {
+  flex: 0 0 30px;
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.gpt-wrapper-esp32-indicator:hover { background: rgba(0, 0, 0, 0.06); }
+.gpt-wrapper-esp32-indicator:focus-visible { outline: 2px solid #9ca3af; outline-offset: -2px; }
+.gpt-wrapper-esp32-dot { width: 9px; height: 9px; border-radius: 50%; background: #9ca3af; }
+.gpt-wrapper-esp32-dot[data-status="offline"] { background: #ef4444; }
+.gpt-wrapper-esp32-dot[data-status="audio_unready"] { background: #eab308; }
+.gpt-wrapper-esp32-dot[data-status="online"] { background: #22c55e; }

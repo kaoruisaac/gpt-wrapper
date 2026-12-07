@@ -10,6 +10,8 @@ import {
   providerInfo,
   switcherButtonState,
 } from "./provider";
+import { UNKNOWN_INDICATOR, indicatorSync, type IndicatorSnapshot } from "./indicator";
+import Esp32Indicator from "./Esp32Indicator";
 import "./styles.css";
 
 type TabInfo = {
@@ -28,6 +30,7 @@ type TabSnapshot = {
 
 type TabHostApi = {
   refresh: () => Promise<void>;
+  indicator: (snapshot: IndicatorSnapshot) => void;
 };
 
 declare global {
@@ -86,6 +89,8 @@ function sameOrder(left: number[], right: number[]): boolean {
 }
 
 function TabBarApp() {
+  const [indicator, setIndicator] = createSignal(UNKNOWN_INDICATOR);
+  const [indicatorUnavailable, setIndicatorUnavailable] = createSignal(false);
   const [snapshot, setSnapshot] = createSignal<TabSnapshot>(EMPTY_SNAPSHOT);
   const [busy, setBusy] = createSignal(false);
   const [dragPreview, setDragPreview] = createSignal<DragPreview | null>(null);
@@ -466,8 +471,14 @@ function TabBarApp() {
   });
 
   onMount(() => {
-    const hostApi: TabHostApi = { refresh };
+    const sync = indicatorSync(
+      () => invoke<IndicatorSnapshot>("get_esp32_indicator_status"),
+      (value, unavailable) => { setIndicator(value); setIndicatorUnavailable(unavailable); },
+      () => console.error("[esp32-indicator] state unavailable"),
+    );
+    const hostApi: TabHostApi = { refresh, indicator: sync.accept };
     window.__GPT_WRAPPER_TAB_HOST__ = hostApi;
+    void sync.start();
     window.addEventListener("pointermove", movePointer);
     window.addEventListener("pointerup", finishTabDrag);
     window.addEventListener("pointercancel", finishTabDrag);
@@ -476,6 +487,7 @@ function TabBarApp() {
     void refresh();
 
     onCleanup(() => {
+      sync.dispose();
       cancelDrag();
       clearGesture();
       clearTimeout(noticeTimer);
@@ -503,6 +515,12 @@ function TabBarApp() {
       classList={{ "is-busy": busy(), "is-reordering": !!dragPreview() }}
       data-provider={activeProvider()}
     >
+      <Esp32Indicator
+        snapshot={indicator()}
+        unavailable={indicatorUnavailable()}
+        open={() => invoke("open_devices_settings")}
+        notice={showNotice}
+      />
       <div class="gpt-wrapper-provider-switcher" role="group" aria-label="Chat provider">
         <For each={PROVIDERS}>
           {(provider) => {

@@ -1,4 +1,4 @@
-import { createSignal, onMount } from "solid-js";
+import { createSignal, onMount, onCleanup } from "solid-js";
 import { render } from "solid-js/web";
 import { invoke } from "@tauri-apps/api/core";
 import "./styles.css";
@@ -7,6 +7,14 @@ import MicrophoneSettings from "./MicrophoneSettings";
 import ShortcutsSettings from "./ShortcutsSettings";
 import { IS_MAC } from "./platform";
 import DevicesSettings from "./DevicesSettings";
+
+import { settingsNavigation, type NavigationSnapshot } from "./navigation";
+
+declare global {
+  interface Window {
+    __GPT_WRAPPER_SETTINGS__?: { navigate: () => Promise<void> };
+  }
+}
 
 type SettingsTab = "general" | "devices" | "bookmarks" | "shortcuts";
 type StatusKind = "" | "success" | "error";
@@ -245,9 +253,32 @@ function GeneralSettings() {
 
 function SettingsApp() {
   const [activeTab, setActiveTab] = createSignal<SettingsTab>("general");
+  const [navigationReady, setNavigationReady] = createSignal(false);
+  const [navigationError, setNavigationError] = createSignal(false);
+  onMount(() => {
+    let disposed = false;
+    const navigation = settingsNavigation(setActiveTab);
+    const navigate = async () => {
+      try {
+        navigation.accept(await invoke<NavigationSnapshot>("take_settings_navigation"));
+        if (!disposed) { setNavigationError(false); setNavigationReady(true); }
+      } catch {
+        if (!disposed) { setNavigationError(true); setNavigationReady(true); }
+        console.error("[gpt-wrapper] Settings navigation unavailable");
+      }
+    };
+    const api = { navigate };
+    window.__GPT_WRAPPER_SETTINGS__ = api;
+    void navigate();
+    onCleanup(() => {
+      disposed = true;
+      navigation.dispose();
+      if (window.__GPT_WRAPPER_SETTINGS__ === api) delete window.__GPT_WRAPPER_SETTINGS__;
+    });
+  });
 
   return (
-    <div class="settings-shell">
+    <div class="settings-shell" style={{ visibility: navigationReady() ? "visible" : "hidden" }}>
       <nav class="sidebar" aria-label="Settings sections">
         <div class="sidebar-title">Settings</div>
         <button
@@ -285,6 +316,7 @@ function SettingsApp() {
       </nav>
 
       <main class="content">
+        <div role="alert" hidden={!navigationError()}>無法讀取 Settings 導航，請再次點擊 ESP32 燈號。</div>
         <section
           class="panel"
           classList={{ "is-active": activeTab() === "general" }}

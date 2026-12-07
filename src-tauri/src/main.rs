@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio_bridge;
+mod esp32_indicator;
+mod settings_navigation;
 mod background_project_switcher;
 // Debug-build-only local verification harness (never compiled into release).
 #[cfg(debug_assertions)]
@@ -1152,13 +1154,15 @@ impl TrayVisibilityState {
 }
 
 struct SettingsWindowState {
-    opening: AtomicBool,
+    opening: Mutex<()>,
+    navigation: Mutex<settings_navigation::Navigation>,
 }
 
 impl SettingsWindowState {
     fn new() -> Self {
         Self {
-            opening: AtomicBool::new(false),
+            opening: Mutex::new(()),
+            navigation: Mutex::new(settings_navigation::Navigation::default()),
         }
     }
 }
@@ -2699,12 +2703,12 @@ fn dismiss_tab_completion_notification(
     Ok(())
 }
 
+fn ensure_ui_caller(label: &str, expected: &str, error: &str) -> Result<(), String> {
+    if label == expected { Ok(()) } else { Err(error.to_string()) }
+}
+
 fn ensure_host_webview(webview: &Webview) -> Result<(), String> {
-    if webview.label() == HOST_WEBVIEW_LABEL {
-        Ok(())
-    } else {
-        Err("tab commands are only available to the host UI".to_string())
-    }
+    ensure_ui_caller(webview.label(), HOST_WEBVIEW_LABEL, "tab commands are only available to the host UI")
 }
 
 #[tauri::command]
@@ -2835,11 +2839,7 @@ async fn close_tab(app: AppHandle, webview: Webview, tab_id: usize) -> Result<Ta
 }
 
 fn ensure_settings_webview(webview: &Webview) -> Result<(), String> {
-    if webview.label() == SETTINGS_WINDOW_LABEL {
-        Ok(())
-    } else {
-        Err("settings commands are only available to the Settings window".to_string())
-    }
+    ensure_ui_caller(webview.label(), SETTINGS_WINDOW_LABEL, "settings commands are only available to the Settings window")
 }
 
 // Only the named provider's list changes. The tray standby is re-targeted
@@ -3072,58 +3072,84 @@ fn activate_existing_main_window(app_handle: &AppHandle) {
     }
 }
 
-fn restore_settings_window(window: &tauri::WebviewWindow) {
-    let _ = window.show();
-    let _ = window.unminimize();
-    let _ = window.set_focus();
+fn restore_settings_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    window.show().map_err(|e| e.to_string())?;
+    window.unminimize().map_err(|e| e.to_string())?;
+    window.set_focus().map_err(|e| e.to_string())
 }
 
-fn open_settings_window(app_handle: &AppHandle) {
-    if let Some(window) = app_handle.get_webview_window(SETTINGS_WINDOW_LABEL) {
-        restore_settings_window(&window);
-        return;
+// Runs on a worker: serialize creation without blocking the UI thread that
+// WebviewWindowBuilder needs on Windows. All callers observe build errors.
+fn open_settings_window_sync(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<SettingsWindowState>();
+    let _opening = state.opening.lock().map_err(|_| "settings_open_lock")?;
+    if let Some(window) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
+        return restore_settings_window(&window);
     }
+    let window = WebviewWindowBuilder::new(
+        app,
+        SETTINGS_WINDOW_LABEL,
+        WebviewUrl::App("settings/index.html".into()),
+    )
+    .title("GPT Wrapper Settings")
+    .inner_size(640.0, 460.0)
+    .min_inner_size(520.0, 360.0)
+    .build()
+    .map_err(|e| e.to_string())?;
+    restore_settings_window(&window)
+}
 
-    let state = app_handle.state::<SettingsWindowState>();
-    if state
-        .opening
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
-
-    let app_handle = app_handle.clone();
+fn open_settings_window(app: &AppHandle) {
+    let app = app.clone();
     thread::spawn(move || {
-        if let Some(window) = app_handle.get_webview_window(SETTINGS_WINDOW_LABEL) {
-            restore_settings_window(&window);
-            app_handle
-                .state::<SettingsWindowState>()
-                .opening
-                .store(false, Ordering::SeqCst);
-            return;
+        if let Err(error) = open_settings_window_sync(&app) {
+            eprintln!("[gpt-wrapper] failed to open Settings: {error}");
         }
-
-        let result = WebviewWindowBuilder::new(
-            &app_handle,
-            SETTINGS_WINDOW_LABEL,
-            WebviewUrl::App("settings/index.html".into()),
-        )
-        .title("GPT Wrapper Settings")
-        .inner_size(640.0, 460.0)
-        .min_inner_size(520.0, 360.0)
-        .build();
-
-        match result {
-            Ok(window) => restore_settings_window(&window),
-            Err(error) => eprintln!("[gpt-wrapper] failed to create Settings window: {error:?}"),
-        }
-
-        app_handle
-            .state::<SettingsWindowState>()
-            .opening
-            .store(false, Ordering::SeqCst);
     });
+}
+
+#[tauri::command]
+fn take_settings_navigation(
+    app: AppHandle,
+    webview: Webview,
+) -> Result<settings_navigation::Snapshot, String> {
+    ensure_settings_webview(&webview)?;
+    app.state::<SettingsWindowState>()
+        .navigation
+        .lock()
+        .map(|mut n| n.take())
+        .map_err(|_| "settings_navigation_lock".into())
+}
+
+#[tauri::command]
+async fn open_devices_settings(app: AppHandle, webview: Webview) -> Result<(), String> {
+    ensure_host_webview(&webview)?;
+    let request = app
+        .state::<SettingsWindowState>()
+        .navigation
+        .lock()
+        .map_err(|_| "settings_navigation_lock")?
+        .devices();
+    let worker_app = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        open_settings_window_sync(&worker_app)?;
+        // The API is installed before the initial take command. If not mounted
+        // yet, that command consumes the pending target instead.
+        worker_app
+            .get_webview_window(SETTINGS_WINDOW_LABEL)
+            .ok_or("settings_unavailable")?
+            .eval("window.__GPT_WRAPPER_SETTINGS__?.navigate?.();")
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|result| result);
+    if result.is_err() {
+        if let Ok(mut navigation) = app.state::<SettingsWindowState>().navigation.lock() {
+            navigation.cancel(request);
+        }
+    }
+    result
 }
 
 fn setup_tray(app: &tauri::App, quitting: Arc<AtomicBool>) -> tauri::Result<()> {
@@ -4550,6 +4576,9 @@ fn main() {
             devices::devices_action,
             devices::devices_wifi,
             get_tabs,
+            devices::get_esp32_indicator_status,
+            open_devices_settings,
+            take_settings_navigation,
             create_tab,
             switch_provider,
             create_project_tab,
@@ -5829,5 +5858,18 @@ mod provider_tab_tests {
         // Opening a bookmark never changes either Default Project.
         assert_eq!(settings.claude.default_project_id, None);
         assert_eq!(settings.default_tab_spec(Provider::Claude).url.as_str(), "https://claude.ai/");
+    }
+}
+
+#[cfg(test)]
+mod ui_caller_tests {
+    use super::*;
+
+    #[test]
+    fn trusted_ui_commands_require_exact_host_or_settings_caller() {
+        for label in [HOST_WEBVIEW_LABEL, SETTINGS_WINDOW_LABEL, "provider-tab-1", "provider-tab-2", "main", "tab-host-extra", "settings-extra", "https://chatgpt.com", ""] {
+            assert_eq!(ensure_ui_caller(label, HOST_WEBVIEW_LABEL, "host_only").is_ok(), label == HOST_WEBVIEW_LABEL);
+            assert_eq!(ensure_ui_caller(label, SETTINGS_WINDOW_LABEL, "settings_only").is_ok(), label == SETTINGS_WINDOW_LABEL);
+        }
     }
 }

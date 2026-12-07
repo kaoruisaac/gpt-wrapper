@@ -142,3 +142,9 @@ mod tests {
         assert!(value["wizard"].is_null());
     }
 }
+
+#[tauri::command]
+pub fn get_esp32_indicator_status(_app: AppHandle, webview: Webview) -> Result<crate::esp32_indicator::Snapshot, String> {
+    crate::ensure_host_webview(&webview)?;
+    Ok(crate::esp32_indicator::Snapshot { status: crate::esp32_indicator::Status::Inactive, transport: None, revision: 0 })
+}

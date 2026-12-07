@@ -158,6 +158,7 @@ pub struct Devices {
     engine: Arc<Mutex<Engine>>,
     stop: Arc<AtomicBool>,
     pub(crate) host: Arc<Mutex<host::HostState>>,
+    indicator: Arc<Mutex<crate::esp32_indicator::Cache>>,
 }
 struct Engine {
     store: Store,
@@ -172,6 +173,43 @@ struct Engine {
     finalize_nonces: Option<(String, String)>,
     pending_error: Option<DeviceError>,
 }
+/// UI/lifecycle eligibility only. Runtime control gates remain independent.
+fn link_eligible(h: &host::HostState, r: &Record) -> bool {
+    h.ready
+        && h.evidence.get(&r.device).is_some_and(|p| {
+            p.pair_id == r.pair_id
+                && p.transport == r.transport
+                && p.runtime_ready
+                && matches!(p.phase.as_str(), "PAIRED" | "FINALIZED")
+                && p.seen.elapsed() < Duration::from_secs(2)
+        })
+}
+
+fn indicator_inputs(h: &host::HostState) -> (Option<String>, bool, bool, Option<&'static str>) {
+    let selected = h.runtime.selected.clone();
+    let record = selected.as_ref().and_then(|id| h.records.get(id));
+    let online = record.is_some_and(|r| link_eligible(h, r));
+    let audio = h.bridge.lock().is_ok_and(|b| b.ready());
+    let transport = record.map(|r| match r.transport {
+        Transport::Wifi => "wifi",
+        Transport::Ble => "ble",
+    });
+    (selected, online, audio, transport)
+}
+
+#[tauri::command]
+pub fn get_esp32_indicator_status(
+    app: AppHandle,
+    webview: Webview,
+) -> Result<crate::esp32_indicator::Snapshot, String> {
+    crate::ensure_host_webview(&webview)?;
+    app.state::<Devices>()
+        .indicator
+        .lock()
+        .map(|c| c.snapshot())
+        .map_err(|_| "indicator_unavailable".into())
+}
+
 impl Devices {
     pub fn start(path: PathBuf, app: AppHandle) -> Result<Self, String> {
         let (store, store_error) = match Store::load(path.clone()) {
@@ -197,28 +235,23 @@ impl Devices {
         workstation::start(stop.clone());
         audio::start(bridge, stop.clone());
         host::start(host.clone(), stop.clone(), app.clone());
+        let indicator = Arc::new(Mutex::new(crate::esp32_indicator::Cache::default()));
+        let notice_indicator = indicator.clone();
         let notice_host = host.clone();
         let notice_stop = stop.clone();
         thread::spawn(move || {
             let mut notices = lifecycle::Notices::default();
             let mut last_status = None;
             while !notice_stop.load(Ordering::SeqCst) {
+                let mut display = (None, crate::esp32_indicator::Status::Unknown, None);
                 let event = notice_host.lock().ok().and_then(|mut h| {
-                    let selected = h.runtime.selected.clone();
-                    let online = h.ready
-                        && selected.as_ref().is_some_and(|id| {
-                            h.records.get(id).is_some_and(|r| {
-                                h.evidence.get(id).is_some_and(|p| {
-                                    p.pair_id == r.pair_id
-                                        && p.transport == r.transport
-                                        && p.runtime_ready
-                                        && matches!(p.phase.as_str(), "PAIRED" | "FINALIZED")
-                                        && p.seen.elapsed() < Duration::from_secs(2)
-                                })
-                            })
-                        });
+                    let (selected, online, audio, transport) = indicator_inputs(&h);
                     let interrupted = h.interruption.take().is_some_and(|id| Some(id) == selected);
-                    let audio = h.bridge.lock().is_ok_and(|b| b.ready());
+                    display = (
+                        selected.clone(),
+                        crate::esp32_indicator::Status::current(selected.is_some(), online, audio),
+                        transport,
+                    );
                     let status = (selected.is_some(), online, audio);
                     if last_status != Some(status) {
                         // Fixed booleans only: no keys, SSIDs, audio or transcript.
@@ -230,6 +263,22 @@ impl Devices {
                     }
                     notices.update(selected, online, audio, interrupted, Instant::now())
                 });
+                // Release host/bridge/cache locks before targeted WebView I/O.
+                let update = notice_indicator
+                    .lock()
+                    .ok()
+                    .and_then(|mut c| c.update(display.0, display.1, display.2));
+                if let Some(update) = update {
+                    if let Some(host) = app.get_webview(crate::HOST_WEBVIEW_LABEL) {
+                        let script = format!(
+                            "window.__GPT_WRAPPER_TAB_HOST__?.indicator?.({});",
+                            serde_json::to_string(&update).expect("indicator serialization")
+                        );
+                        if host.eval(&script).is_err() {
+                            eprintln!("[esp32-indicator] host delivery failed");
+                        }
+                    }
+                }
                 if let Some(interrupted) = event {
                     if interrupted {
                         crate::tab_completion_notifications::device_notice(&app, interrupted);
@@ -269,7 +318,12 @@ impl Devices {
                 thread::sleep(Duration::from_millis(250));
             }
         });
-        Ok(Self { engine, stop, host })
+        Ok(Self {
+            engine,
+            stop,
+            host,
+            indicator,
+        })
     }
     pub fn stop(&self) {
         if let Ok(mut h) = self.host.lock() {
@@ -428,16 +482,7 @@ impl Engine {
             });
         let mut devices = Vec::new();
         for r in self.store.data.pairs.values() {
-            let online = h
-                .as_ref()
-                .and_then(|h| h.evidence.get(&r.device))
-                .is_some_and(|p| {
-                    p.pair_id == r.pair_id
-                        && p.transport == r.transport
-                        && matches!(p.phase.as_str(), "PAIRED" | "FINALIZED")
-                        && p.runtime_ready
-                        && p.seen.elapsed() < Duration::from_secs(2)
-                });
+            let online = h.as_ref().is_some_and(|h| link_eligible(h, r));
             devices.push(json!({"id":r.device,"name":r.name,"ssid":r.ssid,"transport":r.transport,"gatt":h.as_ref().and_then(|h|h.ble_status.get(&r.device)),"pair":"Paired","selected":self.store.data.selected.as_ref()==Some(&r.device),"hostAuth":online,"error":h.as_ref().and_then(|h|if self.store.data.selected.as_ref()==Some(&r.device){h.runtime.route_error.clone()}else{None}),"link":if online{"Online"}else{"Offline"}}));
         }
         for r in self
@@ -1478,6 +1523,84 @@ mod tests {
             seen: Instant::now(),
         }
     }
+    #[test]
+    fn indicator_and_settings_share_fresh_authenticated_link_for_both_transports() {
+        for transport in [Transport::Wifi, Transport::Ble] {
+            for failure in 0..9 {
+                let mut f = fixture();
+                let r = f.engine.store.data.pairs.values().next().unwrap();
+                let mut h = f.engine.host.lock().unwrap();
+                h.ready = true;
+                let mut r = r.clone();
+                r.transport = transport;
+                let mut p = evidence();
+                p.pair_id = r.pair_id.clone();
+                p.transport = transport;
+                match failure {
+                    1 => h.ready = false,
+                    2 => p.pair_id = "wrong".into(),
+                    3 => p.transport = if transport == Transport::Wifi { Transport::Ble } else { Transport::Wifi },
+                    4 => p.phase = "PREPARED".into(),
+                    5 => p.runtime_ready = false,
+                    6 => p.seen -= Duration::from_secs(2),
+                    7 => p.phase = "PAIRED".into(),
+                    _ => {}
+                }
+                h.runtime.selected = Some(r.device.clone());
+                h.records.insert(r.device.clone(), r.clone());
+                if failure != 8 { h.evidence.insert(r.device.clone(), p); }
+                // Match the persisted transport used by Settings.
+                drop(h);
+                let e = &mut f.engine;
+                e.store.data.pairs.insert(r.device.clone(), r.clone());
+                let h = e.host.lock().unwrap();
+                let (_, online, _, meta) = indicator_inputs(&h);
+                assert_eq!(online, failure == 0 || failure == 7, "failure={failure}");
+                assert_eq!(online, link_eligible(&h, &r));
+                assert_eq!(meta, Some(if transport == Transport::Wifi { "wifi" } else { "ble" }));
+                drop(h);
+                let settings = e.snapshot();
+                assert_eq!(settings.devices[0]["hostAuth"], online);
+                assert_eq!(settings.devices[0]["link"], if online { "Online" } else { "Offline" });
+            }
+        }
+    }
+
+    #[test]
+    fn indicator_ignores_other_peers_and_ptt_gate_and_uses_bridge_readiness() {
+        use crate::esp32_indicator::Status;
+        let f = fixture();
+        let mut h = f.engine.host.lock().unwrap();
+        h.ready = true;
+        let r = f.engine.store.data.pairs.values().next().unwrap().clone();
+        let mut p = evidence();
+        p.pair_id = r.pair_id.clone();
+        h.records.insert(r.device.clone(), r.clone());
+        h.evidence.insert(r.device.clone(), p);
+        let status = |h: &host::HostState| {
+            let (selected, online, audio, _) = indicator_inputs(h);
+            Status::current(selected.is_some(), online, audio)
+        };
+        h.bridge.lock().unwrap().status = "Ready".into();
+        assert_eq!(status(&h), Status::Inactive); // An online peer is not selected.
+        h.runtime.selected = Some("other-offline-peer".into());
+        assert_eq!(status(&h), Status::Offline); // Audio cannot override offline.
+        h.runtime.selected = Some(r.device.clone());
+        for gate in [false, true, false] {
+            h.bridge.lock().unwrap().gate = gate;
+            assert_eq!(status(&h), Status::Online);
+        }
+        h.bridge.lock().unwrap().recheck = true;
+        assert_eq!(status(&h), Status::AudioUnready);
+        h.bridge.lock().unwrap().recheck = false;
+        h.bridge.lock().unwrap().status = "Unavailable: cable_input_missing".into();
+        assert_eq!(status(&h), Status::AudioUnready);
+        h.ready = false;
+        assert_eq!(status(&h), Status::Offline);
+        h.runtime.selected = None;
+        assert_eq!(status(&h), Status::Inactive);
+    }
+
     #[test]
     fn ble_completion_requires_transaction_role_original_finalization_and_fresh_new_session() {
         for failure in 0..11 {
