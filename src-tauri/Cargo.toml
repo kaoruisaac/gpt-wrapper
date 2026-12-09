@@ -63,7 +63,7 @@ features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 coreaudio-sys = "0.2.16"
-btleplug = "=0.13.5"
+btleplug = { version = "=0.13.5", path = "vendor/btleplug" }
 futures-util = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 security-framework = "3"

@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     core::GUID,
@@ -129,7 +129,15 @@ pub struct Target {
     pub address: u64,
     #[serde(skip)]
     address_type: BluetoothAddressType,
+    #[serde(skip)]
+    observed: Option<(Instant, Vec<GUID>)>,
 }
+
+fn diagnostic() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("GPTW_BLE_DIAGNOSTICS").is_some_and(|v| v == "1"))
+}
+
 pub fn scan() -> Result<Vec<Target>, String> {
     let _guard = super::DISCOVERY.lock().map_err(|_| "ble_discovery_lock")?;
     scan_named(false, Duration::from_secs(5), &|| true)
@@ -146,7 +154,9 @@ fn scan_named(
     struct Report {
         name: Option<String>,
         runtime_uuid: bool,
+        observed: Option<(Instant, Vec<GUID>)>,
     }
+    let diagnostic = runtime_mode && diagnostic();
     let found = Arc::new(Mutex::new(HashMap::<(u64, i32), Report>::new()));
     let shared = found.clone();
     let w = win_at("scan_create", BluetoothLEAdvertisementWatcher::new())?;
@@ -170,11 +180,15 @@ fn scan_named(
                 } else {
                     "PROV_GPT_"
                 });
-                let has_uuid = runtime_mode
-                    && adv
-                        .ServiceUuids()?
-                        .into_iter()
-                        .any(|uuid| uuid == RUNTIME_SERVICE);
+                let mut advertised = Vec::new();
+                let has_uuid = if !runtime_mode {
+                    false
+                } else if diagnostic {
+                    advertised.extend(adv.ServiceUuids()?);
+                    advertised.contains(&RUNTIME_SERVICE)
+                } else {
+                    adv.ServiceUuids()?.into_iter().any(|uuid| uuid == RUNTIME_SERVICE)
+                };
                 if match_name || has_uuid {
                     let address = a.BluetoothAddress()?;
                     let address_type = a
@@ -188,6 +202,9 @@ fn scan_named(
                                 report.name = Some(name);
                             }
                             report.runtime_uuid |= has_uuid;
+                            if diagnostic && has_uuid {
+                                report.observed = Some((Instant::now(), advertised));
+                            }
                         }
                     }
                 }
@@ -219,6 +236,7 @@ fn scan_named(
                 name: report.name.clone()?,
                 address,
                 address_type: BluetoothAddressType(address_type),
+                observed: report.observed.clone(),
             })
         })
         .collect();
@@ -613,12 +631,20 @@ impl RuntimeLink {
         target: &Target,
         active: &dyn Fn() -> bool,
         step: &dyn Fn(RuntimeStep),
+        generation: u64,
+        attempt: u32,
     ) -> Result<Self, String> {
         use windows::Devices::Bluetooth::GenericAttributeProfile::{
             GattCharacteristicProperties as Properties,
             GattClientCharacteristicConfigurationDescriptorValue as Cccd,
             GattValueChangedEventArgs,
         };
+        let diagnostic = diagnostic();
+        let began = Instant::now();
+        if let Some((at, uuids)) = &target.observed {
+            eprintln!("[esp32-ble] winrt_connect generation={generation} attempt={attempt} app={} id={} address_type={} advertised_name={} scan_age_ms={} advertised_uuids={uuids:?}",
+                env!("CARGO_PKG_VERSION"), target.id, target.address_type.0, target.name, at.elapsed().as_millis());
+        }
         let timeout = Duration::from_secs(10);
         let open = if target.address_type == BluetoothAddressType::Unspecified {
             BluetoothLEDevice::FromBluetoothAddressAsync(target.address)
@@ -715,7 +741,11 @@ impl RuntimeLink {
             } else {
                 "unavailable"
             });
-        eprintln!("[esp32-pairing] ble_runtime discovery strategy=all_uncached total_service_count={total_service_count:?} runtime_match_count={runtime_match_count} status={discovery_status:?} hresult={hresult} elapsed_ms={} outcome={outcome}", discovery_started.elapsed().as_millis());
+        eprintln!("[esp32-pairing] ble_runtime discovery generation={generation} attempt={attempt} strategy=all_uncached total_service_count={total_service_count:?} runtime_match_count={runtime_match_count} status={discovery_status:?} hresult={hresult} elapsed_ms={} outcome={outcome}", discovery_started.elapsed().as_millis());
+        if diagnostic {
+            let uuids: Vec<_> = link.owner.services.iter().map(|service| service.Uuid()).collect();
+            eprintln!("[esp32-ble] winrt_gatt generation={generation} discovered={uuids:?}");
+        }
         let service = &link.owner.services[selected?];
         step(RuntimeStep::Service);
         let result = runtime_wait_with(
@@ -743,6 +773,9 @@ impl RuntimeLink {
                 "runtime_characteristic_properties",
                 ch.CharacteristicProperties(),
             )?;
+            if diagnostic {
+                eprintln!("[esp32-ble] winrt_characteristic generation={generation} uuid={uuid:?} properties={}", properties.0);
+            }
             if uuid == RUNTIME_WRITE && properties.contains(Properties::Write) {
                 link.write = Some(ch);
             } else if uuid == RUNTIME_CONTROL && properties.contains(Properties::Notify) {
@@ -809,6 +842,9 @@ impl RuntimeLink {
                     result.ProtocolError().ok().and_then(|e| e.Value().ok()),
                 ));
             }
+            if diagnostic {
+                eprintln!("[esp32-ble] winrt_subscription generation={generation} operation={label} status={}", status.0);
+            }
             step(milestone);
         }
         let queue = notifications.clone();
@@ -820,19 +856,29 @@ impl RuntimeLink {
                     BluetoothLEDevice,
                     windows::core::IInspectable,
                 >::new(move |device, _| {
-                    if device.as_ref().is_none_or(|d| {
-                        d.ConnectionStatus().map_or(true, |s| {
-                            s != windows::Devices::Bluetooth::BluetoothConnectionStatus::Connected
-                        })
-                    }) {
+                    let status = device.as_ref().map(BluetoothLEDevice::ConnectionStatus);
+                    if status.as_ref().is_none_or(|s| s.as_ref().map_or(true, |s| {
+                        *s != windows::Devices::Bluetooth::BluetoothConnectionStatus::Connected
+                    })) {
                         queue.fail(super::NotificationFault::Disconnected);
+                        if diagnostic {
+                            eprintln!("[esp32-ble] winrt_disconnect generation={generation} elapsed_ms={} result={status:?}", began.elapsed().as_millis());
+                        }
                     }
                     Ok(())
                 })),
         )?);
         let queue = notifications.clone();
         link.session_status_token=Some(win_at("runtime_session_handler", session.SessionStatusChanged(&TypedEventHandler::<GattSession,windows::Devices::Bluetooth::GenericAttributeProfile::GattSessionStatusChangedEventArgs>::new(move |_,args|{
-            if args.as_ref().is_none_or(|a|a.Status().map_or(true,|s|s!=GattSessionStatus::Active)){queue.fail(super::NotificationFault::Disconnected);}Ok(())
+            let status = args.as_ref().map(|args| args.Status());
+            if status.as_ref().is_none_or(|s| s.as_ref().map_or(true, |s| *s != GattSessionStatus::Active)) {
+                queue.fail(super::NotificationFault::Disconnected);
+                if diagnostic {
+                    let reason = args.as_ref().map(|args| args.Error());
+                    eprintln!("[esp32-ble] winrt_session_lost generation={generation} elapsed_ms={} status={status:?} reason={reason:?}", began.elapsed().as_millis());
+                }
+            }
+            Ok(())
         })))?);
         while win_at("runtime_session_status", session.SessionStatus())?
             != GattSessionStatus::Active
@@ -848,6 +894,9 @@ impl RuntimeLink {
         )? != windows::Devices::Bluetooth::BluetoothConnectionStatus::Connected
         {
             return Err("ble_runtime_device_disconnected".into());
+        }
+        if diagnostic {
+            eprintln!("[esp32-ble] winrt_session_active generation={generation} elapsed_ms={}", began.elapsed().as_millis());
         }
         step(RuntimeStep::SessionActive);
         Ok(link)

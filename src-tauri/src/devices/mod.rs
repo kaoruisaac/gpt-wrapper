@@ -1166,7 +1166,7 @@ impl Engine {
         }
         if matches!(stage.as_str(), "waiting_wifi_only" | "waiting_runtime") {
             let c = self.candidate.as_ref().ok_or("missing_candidate")?;
-            let (checks, elapsed) = {
+            let (checks, elapsed, terminal_error) = {
                 let h = self.host.lock().map_err(|_| "host_lock")?;
                 let checks = h.evidence.get(&c.device).map(|p| {
                     (
@@ -1189,7 +1189,10 @@ impl Engine {
                 } else {
                     self.stage_at.elapsed()
                 };
-                (checks, elapsed)
+                let terminal_error = h.ble_pairing.as_ref()
+                    .filter(|p| c.transport == Transport::Ble && p.device == c.device)
+                    .and_then(|p| p.terminal_error);
+                (checks, elapsed, terminal_error)
             };
             let window = if c.transport == Transport::Ble {
                 transport::BLE_PAIRING_WINDOW
@@ -1236,22 +1239,18 @@ impl Engine {
                 self.stage("done");
                 return Ok(());
             }
-            if elapsed >= window {
+            if elapsed >= window || terminal_error.is_some() {
                 if c.transport == Transport::Ble {
-                    let reason = self
-                        .host
-                        .lock()
-                        .ok()
-                        .and_then(|h| {
-                            h.ble_pairing
-                                .as_ref()
-                                .filter(|p| p.device == c.device)
-                                .map(|p| {
+                    let reason = terminal_error
+                        .or_else(|| {
+                            self.host.lock().ok().and_then(|h| {
+                                h.ble_pairing.as_ref().filter(|p| p.device == c.device).map(|p| {
                                     p.timeout(
                                         checks.is_some_and(|s| s.3),
                                         checks.is_some_and(|s| s.4),
                                     )
                                 })
+                            })
                         })
                         .unwrap_or("ble_runtime_discovery_timeout");
                     self.pairing_log(&format!(

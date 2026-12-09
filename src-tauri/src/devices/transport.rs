@@ -89,6 +89,7 @@ pub(super) struct RuntimePairing {
     pub attempts: u32,
     pub reached: RuntimeStep,
     pub last_error: Option<String>,
+    pub terminal_error: Option<&'static str>,
     previous: Option<(u64, RuntimeStep)>,
     history: VecDeque<String>,
 }
@@ -105,6 +106,7 @@ impl RuntimePairing {
             attempts: 0,
             reached: RuntimeStep::AwaitingScan,
             last_error: None,
+            terminal_error: None,
             previous: None,
             history: VecDeque::new(),
         }
@@ -150,6 +152,16 @@ impl RuntimePairing {
 
     pub fn history(&self) -> String {
         self.history.iter().cloned().collect::<Vec<_>>().join(" / ")
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn fail_authentication(&mut self) {
+        const REASON: &str = "ble_runtime_authentication_failed";
+        self.terminal_error = Some(REASON);
+        if let Some(alive) = &self.link_alive {
+            alive.store(false, Ordering::SeqCst);
+        }
+        self.error(REASON);
     }
 
     pub fn timeout(&self, proof: bool, fresh: bool) -> &'static str {
@@ -419,7 +431,9 @@ impl Mux {
                         h.ble_pairing
                             .as_ref()
                             .filter(|p| {
-                                p.deadline > Instant::now() && h.records.contains_key(&p.device)
+                                p.deadline > Instant::now()
+                                    && h.records.contains_key(&p.device)
+                                    && p.terminal_error.is_none()
                             })
                             .map(|p| (p.device.clone(), p.deadline))
                     })
@@ -503,7 +517,19 @@ impl Mux {
                 );
                 drop(_scan);
                 if candidate.is_some() {
-                    retry_candidate_at = Instant::now() + Duration::from_millis(300);
+                    let retry_ms = if cfg!(target_os = "macos") {
+                        shared
+                            .lock()
+                            .ok()
+                            .and_then(|h| {
+                                h.ble_pairing.as_ref().filter(|p| p.terminal_error.is_none())
+                                    .map(|p| 300 * (1 + u64::from(p.attempts.min(2))))
+                            })
+                            .unwrap_or(300)
+                    } else {
+                        300
+                    };
+                    retry_candidate_at = Instant::now() + Duration::from_millis(retry_ms);
                 }
                 if focus() != pairing {
                     continue;
@@ -553,6 +579,7 @@ impl Mux {
                             let generation = GENERATION.fetch_add(1, Ordering::SeqCst);
                             let alive = Arc::new(AtomicBool::new(true));
                             let mut target = matching[0].clone();
+                            let mut attempt = 0;
                             if candidate.is_some() {
                                 if let Ok(mut h) = shared.lock() {
                                     if let Some(p) =
@@ -563,6 +590,7 @@ impl Mux {
                                         p.generation = generation;
                                         p.link_alive = Some(alive.clone());
                                         p.attempts += 1;
+                                        attempt = p.attempts;
                                         p.report(RuntimeStep::Advertisement);
                                     }
                                 }
@@ -644,8 +672,9 @@ impl Mux {
                                         };
                                         runtime_step(&shared, &endpoint, RuntimeStep::Connecting);
                                         let step = |step| runtime_step(&shared, &endpoint, step);
-                                        let result =
-                                            ble::RuntimeLink::connect(&target, &active, &step);
+                                        let result = ble::RuntimeLink::connect(
+                                            &target, &active, &step, generation, attempt,
+                                        );
                                         drop(guard);
                                         result?
                                     };
@@ -834,6 +863,17 @@ impl Mux {
                                                 match (kind, channel) {
                                                     (1, 1) => {
                                                         let Some(bytes) = open(&r, &bytes) else {
+                                                            #[cfg(target_os = "macos")]
+                                                            if pairing_deadline.is_some() {
+                                                                if let Ok(mut h) = shared.lock() {
+                                                                    if let Some(p) = h.ble_pairing.as_mut().filter(|p| {
+                                                                        p.device == r.device && p.active_generation(Some(generation))
+                                                                    }) {
+                                                                        p.fail_authentication();
+                                                                        return Err("ble_runtime_authentication_failed".into());
+                                                                    }
+                                                                }
+                                                            }
                                                             continue;
                                                         };
                                                         if !first_control {
@@ -1170,6 +1210,20 @@ impl Drop for Mux {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn authentication_failure_retires_the_current_pairing_generation() {
+        let mut pairing = RuntimePairing::new("AABBCCDDEEFF".into());
+        pairing.generation = 13;
+        pairing.link_alive = Some(Arc::new(AtomicBool::new(true)));
+        assert!(pairing.active_generation(Some(13)));
+        assert!(!pairing.active_generation(Some(12)));
+        pairing.fail_authentication();
+        assert!(!pairing.active_generation(Some(13)));
+        assert_eq!(pairing.terminal_error, Some("ble_runtime_authentication_failed"));
+        assert_eq!(pairing.deadline - pairing.began, BLE_PAIRING_WINDOW);
+    }
+
     #[test]
     fn runtime_domain_binds_pair_transport_and_role() {
         let r = Record {

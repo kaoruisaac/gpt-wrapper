@@ -189,7 +189,12 @@ void onEvent(arduino_event_t *e){
   if(event.id&&wifiEvents&&xQueueSend(wifiEvents,&event,0)!=pdTRUE)wifiEventOverflow=true;
 }
 void onSetupDisconnect(void*,esp_event_base_t,int32_t,void *data){
-  disconnectedSetupSession=static_cast<const protocomm_ble_event_t*>(data)->conn_handle;
+  const auto *event=static_cast<const protocomm_ble_event_t*>(data);
+  disconnectedSetupSession=event->conn_handle;
+#if GPTW_BLE_DIAGNOSTICS
+  Serial.printf("[BLE-DIAG] setup_disconnect ms=%lu conn=%u reason=%u\n",
+    (unsigned long)millis(),event->conn_handle,event->disconnect_reason);
+#endif
 }
 const char *text(cJSON *o,const char *name){const cJSON *v=cJSON_GetObjectItemCaseSensitive(o,name);return cJSON_IsString(v)?v->valuestring:nullptr;}
 bool only(cJSON *o,const char *allowed){for(cJSON *i=o?o->child:nullptr;i;i=i->next){String needle=String("|")+i->string+"|";if(!strstr(allowed,needle.c_str()))return false;}return true;}
@@ -199,6 +204,18 @@ esp_err_t setupEndpoint(uint32_t session,const uint8_t *in,ssize_t len,uint8_t *
   Serial.println("[SETUP] enter");
   Guard guard(pdMS_TO_TICKS(1500));
   if(!guard.locked){Serial.println("[SETUP] lock_timeout");return ESP_ERR_TIMEOUT;}
+#if GPTW_BLE_ISOLATED_IDENTITY || GPTW_BLE_DIAGNOSTICS
+  const bool wasKnown=setupOnAirKnown;
+  if(session<=UINT16_MAX)observeSetupConnection(uint16_t(session));
+#if GPTW_BLE_DIAGNOSTICS
+  if(!wasKnown&&setupOnAirKnown){
+    logBleAddress("setup_connection_ota",setupOnAirAddress);
+    Serial.printf("[BLE-DIAG] setup_connect conn=%lu status=0\n",(unsigned long)session);
+  }
+#else
+  (void)wasKnown;
+#endif
+#endif
   Serial.println("[SETUP] lock_acquired");
   if(!in||len<=0||len>2048){Serial.println("[SETUP] invalid_bounds");return ESP_ERR_INVALID_ARG;}
   cJSON *q=cJSON_ParseWithLength((const char*)in,len);if(!q){Serial.println("[SETUP] invalid_json");return ESP_ERR_INVALID_ARG;}
@@ -466,6 +483,9 @@ void setup(){
   }
   startAudio();
   lastButtonActivity=millis();
+#if GPTW_BLE_DIAGNOSTICS
+  Serial.printf("[BLE-DIAG] build firmware=%s sdk=%s isolated=%d\n",FIRMWARE_VERSION,ESP.getSdkVersion(),GPTW_BLE_ISOLATED_IDENTITY);
+#endif
   Serial.printf("[BOOT] GPTW %s %s (%s)\n",FIRMWARE_VERSION,device.c_str(),bleOn?"SETUP_BLE":record.transport==RuntimeTransport::Ble?"BLE_RUNTIME":"WIFI_ONLY");
 }
 void loop(){
@@ -476,6 +496,9 @@ void loop(){
     const uint32_t sampledAt=millis();
     const uint8_t buttonMask=readButtonMask();
     if(!sleepPreparing){
+#if GPTW_BLE_DIAGNOSTICS
+      if(bleOn&&setupHandoff!=SetupHandoff::Stopping)logSetupDatabase();
+#endif
       updatePowerInput(sampledAt,buttonMask);
       if(!resetRequested&&(!runtimeInputInhibited||armAfterWake(sampledAt,buttonMask)))updateButtons(sampledAt,buttonMask);
       if(!fatal){serviceRuntimeBle();updateWifi();updateNetwork();serviceRuntimeBle();}

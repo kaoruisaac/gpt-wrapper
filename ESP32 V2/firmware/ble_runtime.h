@@ -18,6 +18,124 @@ static const ble_uuid128_t BLE_WRITE = RUNTIME_UUID(1);
 static const ble_uuid128_t BLE_CONTROL = RUNTIME_UUID(2);
 static const ble_uuid128_t BLE_AUDIO = RUNTIME_UUID(3);
 #undef RUNTIME_UUID
+// Compare on the same device with a diagnostic build. Retain legacy by default
+// until physical Mac and Windows evidence supports changing the rollout.
+#ifndef GPTW_BLE_ISOLATED_IDENTITY
+#define GPTW_BLE_ISOLATED_IDENTITY 0
+#endif
+#ifndef GPTW_BLE_DIAGNOSTICS
+#define GPTW_BLE_DIAGNOSTICS 0
+#endif
+
+#if GPTW_BLE_ISOLATED_IDENTITY || GPTW_BLE_DIAGNOSTICS
+static ble_addr_t setupOnAirAddress={};
+static bool setupOnAirKnown=false;
+
+static void observeSetupConnection(uint16_t conn){
+  if(setupOnAirKnown)return;
+  ble_gap_conn_desc desc={};
+  const int rc=ble_gap_conn_find(conn,&desc);
+  if(!rc){
+    setupOnAirAddress=desc.our_ota_addr;
+    setupOnAirKnown=true;
+  }
+}
+#endif
+
+#if GPTW_BLE_DIAGNOSTICS
+static void logBleAddress(const char *event,const ble_addr_t &address){
+  const uint8_t *b=address.val; // NimBLE stores the least-significant byte first.
+  Serial.printf("[BLE-DIAG] %s ms=%lu type=%u address=%02X:%02X:%02X:%02X:%02X:%02X\n",
+    event,(unsigned long)millis(),address.type,b[5],b[4],b[3],b[2],b[1],b[0]);
+}
+static void logSetupDatabase(){
+  static bool logged=false;
+  const bool advertising=ble_hs_synced()&&ble_gap_adv_active();
+  if(logged||(!advertising&&!setupOnAirKnown))return;
+  logged=true;
+  // Arduino WiFiProv 3.3.12 default service, in NimBLE host byte order.
+  const ble_uuid128_t svc=BLE_UUID128_INIT(0xb4,0xdf,0x5a,0x1c,0x3f,0x6b,0xf4,0xbf,0xea,0x4a,0x82,0x03,0x04,0x90,0x1a,0x02);
+  uint16_t serviceHandle=0;
+  const int gatt=ble_gatts_find_svc(&svc.u,&serviceHandle);
+  Serial.printf("[BLE-DIAG] setup_db generation=1 advertising_active=%u service_rc=%d service_handle=%u\n",advertising,gatt,serviceHandle);
+  if(!gatt){
+    for(uint8_t slot=0x4f;slot<=0x54;++slot){
+      auto chr=svc;chr.value[12]=slot;chr.value[13]=0xff;
+      uint16_t definition=0,value=0;
+      const int rc=ble_gatts_find_chr(&svc.u,&chr.u,&definition,&value);
+      Serial.printf("[BLE-DIAG] setup_chr suffix=ff%02x rc=%d definition=%u value=%u\n",slot,rc,definition,value);
+    }
+  }
+  ble_addr_t addr={};
+  int rc=ble_hs_id_infer_auto(0,&addr.type);
+  if(!rc)rc=ble_hs_id_copy_addr(addr.type,addr.val,nullptr);
+  if(!rc)logBleAddress("setup_advertising_identity",addr);
+  else Serial.printf("[BLE-DIAG] setup_advertising_identity rc=%d\n",rc);
+}
+#endif
+
+#if GPTW_BLE_ISOLATED_IDENTITY
+// Only the dedicated namespace stores this value. Ordinary pairing reset clears
+// gptw-x1 and Wi-Fi, so the physical device keeps its controller identity.
+static esp_err_t loadRuntimeIdentity(const ble_addr_t &setup,uint8_t (&identity)[6]){
+  auto valid=[&](const uint8_t *a){
+    unsigned ones=__builtin_popcount(a[5]&0x3f);
+    for(unsigned i=0;i<5;++i)ones+=__builtin_popcount(a[i]);
+    return (a[5]&0xc0)==0xc0 && ones>0 && ones<46 && memcmp(a,setup.val,6)!=0;
+  };
+  nvs_handle_t h;
+  esp_err_t rc=nvs_open("gptw-ble-id",NVS_READWRITE,&h);
+  if(rc!=ESP_OK)return rc;
+  size_t len=sizeof(identity);
+  rc=nvs_get_blob(h,"runtime-v1",identity,&len);
+  if(rc==ESP_ERR_NVS_NOT_FOUND){
+    // NimBLE gets entropy from the synchronized controller (HCI LE Rand).
+    ble_addr_t candidate={};
+    rc=ESP_ERR_INVALID_STATE;
+    for(unsigned draw=0;draw<4;++draw){
+      const int rng=ble_hs_id_gen_rnd(0,&candidate);
+      if(rng){rc=rng;break;}
+      if(!valid(candidate.val))continue;
+      memcpy(identity,candidate.val,sizeof(identity));
+      rc=nvs_set_blob(h,"runtime-v1",identity,sizeof(identity));
+      if(rc==ESP_OK)rc=nvs_commit(h);
+      break;
+    }
+  }else if(rc==ESP_OK && (len!=sizeof(identity)||!valid(identity))){
+    rc=ESP_ERR_INVALID_STATE; // Preserve invalid or colliding metadata for diagnosis.
+  }
+  nvs_close(h);
+  return rc;
+}
+
+static int configureRuntimeIdentity(ble_addr_t &address){
+  ble_addr_t setup=setupOnAirAddress;
+  if(!setupOnAirKnown){
+    if(finalizedThisBoot)return ESP_ERR_INVALID_STATE; // The live handoff requires an observed Setup address.
+    // Cold boot of a paired device does not bring up Setup. The unmodified
+    // protocomm path uses the public controller identity on this ESP32-S3
+    // when no custom/random identity has been installed.
+    setup.type=BLE_ADDR_PUBLIC;
+    const int rc=ble_hs_id_copy_addr(setup.type,setup.val,nullptr);
+    if(rc)return rc;
+  }
+  static uint8_t saved[6]={};
+  static bool loaded=false;
+  if(!loaded){
+    int rc=loadRuntimeIdentity(setup,saved);
+    if(rc)return rc;
+    loaded=true;
+  }
+  if(!memcmp(saved,setup.val,sizeof(saved)))return ESP_ERR_INVALID_STATE;
+  int rc=ble_hs_id_set_rnd(saved);
+  if(rc)return rc;
+  address.type=BLE_OWN_ADDR_RANDOM;
+  rc=ble_hs_id_copy_addr(BLE_ADDR_RANDOM,address.val,nullptr);
+  if(rc)return rc;
+  return memcmp(address.val,saved,sizeof(saved))==0?0:ESP_ERR_INVALID_STATE;
+}
+#endif
+
 struct BleFragment {uint32_t generation;uint16_t size;uint8_t bytes[512];};
 struct BleMessage {uint32_t generation=0,epoch=0,queuedAt=0,ticket=0;Traffic traffic=Traffic::Reliable;uint16_t size=0;uint8_t bytes[768]={};};
 QueueHandle_t bleRx=nullptr,bleControlQueue=nullptr,bleUrgentQueue=nullptr,bleAudioQueue=nullptr;
@@ -136,6 +254,12 @@ static std::atomic<int> stopResult{INT_MIN};
 static bool portOwned=false,hostStarted=false;
 static uint32_t runtimeDue=0;
 static uint8_t runtimeAttempts=0;
+#if GPTW_BLE_DIAGNOSTICS
+static uint32_t runtimeDatabaseGeneration=0;
+#endif
+#if GPTW_BLE_ISOLATED_IDENTITY
+static std::atomic<int> runtimeIdentityFault{0};
+#endif
 
 static int runtimeAccess(uint16_t conn,uint16_t,ble_gatt_access_ctxt *ctx,void*){
   if(ctx->op!=BLE_GATT_ACCESS_OP_WRITE_CHR)return BLE_ATT_ERR_READ_NOT_PERMITTED;
@@ -168,6 +292,26 @@ static int runtimeGap(ble_gap_event *event,void*){
     const auto conn=event->connect.conn_handle;
     Serial.printf("[BLE] connect status=%d\n",event->connect.status);
     if(event->connect.status){restartAdvertising=true;break;}
+#if GPTW_BLE_ISOLATED_IDENTITY || GPTW_BLE_DIAGNOSTICS
+    ble_gap_conn_desc desc={};
+    const int find=ble_gap_conn_find(conn,&desc);
+#if GPTW_BLE_DIAGNOSTICS
+    if(!find)logBleAddress("runtime_connection_ota",desc.our_ota_addr);
+    Serial.printf("[BLE-DIAG] runtime_connect db=%lu generation=%lu conn=%u address_rc=%d\n",
+      (unsigned long)runtimeDatabaseGeneration,(unsigned long)(bleGeneration.load()+1),conn,find);
+#endif
+#if GPTW_BLE_ISOLATED_IDENTITY
+    uint8_t configured[6]={};
+    const int check=find?find:ble_hs_id_copy_addr(BLE_ADDR_RANDOM,configured,nullptr);
+    if(check||desc.our_ota_addr.type!=BLE_ADDR_RANDOM||
+        memcmp(desc.our_ota_addr.val,configured,sizeof(configured))){
+      runtimeIdentityFault=check?check:ESP_ERR_INVALID_STATE;
+      runtimeBleOn=false;
+      ble_gap_terminate(conn,BLE_ERR_REM_USER_CONN_TERM);
+      break;
+    }
+#endif
+#endif
     if(runtimeConnected){ble_gap_terminate(conn,BLE_ERR_REM_USER_CONN_TERM);break;}
     runtimeConn=conn;
     runtimeMtu=ble_att_mtu(conn);
@@ -194,6 +338,11 @@ static int runtimeGap(ble_gap_event *event,void*){
     connectionChanged=true;
     restartAdvertising=true;
     Serial.printf("[BLE] disconnected reason=%d\n",event->disconnect.reason);
+#if GPTW_BLE_DIAGNOSTICS
+    Serial.printf("[BLE-DIAG] runtime_disconnect ms=%lu db=%lu generation=%lu conn=%u reason=%d\n",
+      (unsigned long)millis(),(unsigned long)runtimeDatabaseGeneration,(unsigned long)bleGeneration.load(),
+      event->disconnect.conn.conn_handle,event->disconnect.reason);
+#endif
     break;
   case BLE_GAP_EVENT_MTU:
     if(event->mtu.conn_handle==runtimeConn.load()){
@@ -210,6 +359,11 @@ static int runtimeGap(ble_gap_event *event,void*){
       audioSubscribed=event->subscribe.cur_notify;
       Serial.printf("[BLE] audio_subscribe=%u\n",event->subscribe.cur_notify);
     }else break;
+#if GPTW_BLE_DIAGNOSTICS
+    Serial.printf("[BLE-DIAG] runtime_subscribe ms=%lu db=%lu generation=%lu handle=%u notify=%u reason=%u\n",
+      (unsigned long)millis(),(unsigned long)runtimeDatabaseGeneration,(unsigned long)bleGeneration.load(),
+      event->subscribe.attr_handle,event->subscribe.cur_notify,event->subscribe.reason);
+#endif
     if(!event->subscribe.cur_notify)markBleFault(BleFault::Subscription);
     break;
   }
@@ -217,10 +371,19 @@ static int runtimeGap(ble_gap_event *event,void*){
 }
 
 static int advertiseRuntime(){
-  uint8_t addressType=0;
+  ble_addr_t address={};
+#if GPTW_BLE_ISOLATED_IDENTITY
+  int rc=configureRuntimeIdentity(address);
+  if(rc){runtimeIdentityFault=rc;return rc;}
+#else
   int rc=ble_hs_util_ensure_addr(0);
-  if(!rc)rc=ble_hs_id_infer_auto(0,&addressType);
+  if(!rc)rc=ble_hs_id_infer_auto(0,&address.type);
   if(rc)return rc;
+#if GPTW_BLE_DIAGNOSTICS
+  const int read=ble_hs_id_copy_addr(address.type,address.val,nullptr);
+  if(read)Serial.printf("[BLE-DIAG] runtime_identity_read rc=%d\n",read);
+#endif
+#endif
   ble_hs_adv_fields primary={};
   primary.flags=BLE_HS_ADV_F_DISC_GEN|BLE_HS_ADV_F_BREDR_UNSUP;
   primary.uuids128=&BLE_SERVICE;
@@ -237,7 +400,13 @@ static int advertiseRuntime(){
   ble_gap_adv_params params={};
   params.conn_mode=BLE_GAP_CONN_MODE_UND;
   params.disc_mode=BLE_GAP_DISC_MODE_GEN;
-  return ble_gap_adv_start(addressType,nullptr,BLE_HS_FOREVER,&params,runtimeGap,nullptr);
+  rc=ble_gap_adv_start(address.type,nullptr,BLE_HS_FOREVER,&params,runtimeGap,nullptr);
+#if GPTW_BLE_DIAGNOSTICS
+  if(!rc)logBleAddress("runtime_advertising_identity",address);
+  Serial.printf("[BLE-DIAG] runtime_advertising db=%lu isolated=%d rc=%d\n",
+    (unsigned long)runtimeDatabaseGeneration,GPTW_BLE_ISOLATED_IDENTITY,rc);
+#endif
+  return rc;
 }
 
 static void runtimeHostTask(void*){
@@ -302,6 +471,16 @@ static void runtimeStartFailed(const char *reason,int result){
 // Cold boot, handoff and wake enter through the same nonblocking sync wait.
 void serviceRuntimeLifecycle(){
   if(fatal||bleOn||sleepPreparing||record.state!=PAIRED||record.transport!=RuntimeTransport::Ble)return;
+#if GPTW_BLE_ISOLATED_IDENTITY
+  if(const int identityError=runtimeIdentityFault.load()){
+    Serial.printf("[BLE] runtime_identity_failed rc=%d\n",identityError);
+    stopRuntimeBle();
+    runtimeBleState=RuntimeBleState::Failed;
+    fatal=true;
+    error("HostError","ble_runtime","runtime_identity_failed");
+    return;
+  }
+#endif
   if(runtimeBleState==RuntimeBleState::Off){
     if((int32_t)(millis()-runtimeDue)<0)return;
     ++runtimeAttempts;
@@ -314,6 +493,9 @@ void serviceRuntimeLifecycle(){
     runtimeFault=false;
     const auto controller=esp_bt_controller_get_status();
     if(controller!=ESP_BT_CONTROLLER_STATUS_IDLE){runtimeStartFailed("controller_busy",controller);return;}
+#if GPTW_BLE_DIAGNOSTICS
+    ++runtimeDatabaseGeneration;
+#endif
     const int init=nimble_port_init();
     Serial.printf("[BLE] init result=%d controller=%d\n",init,esp_bt_controller_get_status());
     if(init){runtimeStartFailed("init_failed",init);return;}
@@ -365,7 +547,20 @@ void serviceRuntimeLifecycle(){
     revoke();
     clearBleQueues(true);
   }
+#if GPTW_BLE_DIAGNOSTICS
+  static uint32_t loggedGeneration=0;
+  if(loggedGeneration!=runtimeDatabaseGeneration){
+    loggedGeneration=runtimeDatabaseGeneration;
+    uint16_t serviceHandle=0;
+    const int gatt=ble_gatts_find_svc(&BLE_SERVICE.u,&serviceHandle);
+    Serial.printf("[BLE-DIAG] runtime_db generation=%lu attempt=%u service_rc=%d service=%u write=%u control=%u audio=%u\n",
+      (unsigned long)runtimeDatabaseGeneration,runtimeAttempts,gatt,serviceHandle,runtimeWriteHandle,runtimeControlHandle,runtimeAudioHandle);
+  }
+#endif
   const int rc=ble_gap_adv_active()||runtimeConnected?0:advertiseRuntime();
+#if GPTW_BLE_ISOLATED_IDENTITY
+  if(runtimeIdentityFault.load())return; // Retire on the next lifecycle tick.
+#endif
   Serial.printf("[BLE] host_synced=1 service_ready=1 advertising_result=%d\n",rc);
   if(rc||(!ble_gap_adv_active()&&!runtimeConnected)){
     runtimeStartFailed("advertising",rc?rc:ESP_ERR_INVALID_STATE);
