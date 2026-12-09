@@ -5,11 +5,12 @@
 One pairing uses exactly one runtime transport. Only the selected, committed,
 authenticated peer may control the app. Both transports enter the same Rust Host,
 raw-button arbitrator, permission leases, P8AU decoder and CPAL bridge. No hotspot,
-Bluetooth audio/HID profile, audio compression, automatic transport fallback,
+Bluetooth audio/HID profile, automatic transport fallback,
 extra audio driver, Android support or legacy `esp32/` firmware change is included.
 The virtual microphone remains Windows VB-CABLE / macOS `VB-Cable` (the exact
 Core Audio device name). PCM remains 16 kHz, signed16, mono, 320 samples / 20 ms;
-the bridge retains +12 dB, limiter, jitter buffer and 48 kHz playback.
+the bridge retains +12 dB, limiter, jitter buffer and 48 kHz playback. ESP32 V2
+uses IMA ADPCM for BLE by default and PCM for Wi-Fi.
 
 The user confirmed on 2026-12-03 and reaffirmed on 2026-12-06 that macOS
 preserves its current behavior while the screen is locked. Sleep and switching out of the user session revoke
@@ -70,8 +71,8 @@ All multibyte integers are unsigned big-endian.
 
 A sender snapshots the actual ATT payload (MTU minus 3) for each message and uses
 `min(255, payload - 12)` fragment data bytes. MTU 247 therefore means at most
-232 fragment data bytes, not one 688-byte audio notification. Audio totals exactly
-688 bytes; the control envelope is bounded to 768 bytes and its inner P6/X1
+232 fragment data bytes. Valid BLE audio totals are exactly 212 bytes (IMA ADPCM)
+or 688 bytes (PCM). The control envelope is bounded to 768 bytes and its inner P6/X1
 packet remains bounded to 512 bytes. Empty, oversized, inconsistent, duplicate,
 stale or conflicting fragments do not reach the packet decoder. Host reassembly
 is connection-local, allows at most four messages, expires after 200 ms, and keeps
@@ -136,6 +137,51 @@ binds control and audio to the transport/domain/version/pair and fresh session.
 AES-GCM validation and replay checks run after complete frame assembly. BLE link
 encryption is not a substitute for application authentication or P8AU encryption.
 
+## P8AU/1 audio formats
+
+The 32-byte header starts with ASCII `P8AU` and version byte `1`. Byte 5 is
+the authenticated format. Device (6 bytes), session binding (8), sequence (8)
+and segment (4) follow in their existing positions. Sequence and segment are
+big-endian. The entire header is AES-256-GCM AAD. A 16-byte GCM tag follows the
+encrypted audio payload. The existing HKDF label, nonce derivation, sequence
+limit and replay domain are shared by both formats in each session.
+
+| Format | Transport | Plaintext | Total |
+| --- | --- | ---: | ---: |
+| 1 · signed 16-bit LE PCM | Wi-Fi and BLE | 640 bytes | 688 bytes |
+| 2 · mono IMA ADPCM | BLE | 164 bytes | 212 bytes |
+
+Both formats reconstruct 320 samples (20 ms at 16 kHz). Format 2 is an
+independent raw block. Bytes 0–1 store source sample 0 (signed little-endian),
+byte 2 is the initial IMA step index (0–88), and byte 3 is zero. The remaining
+160 bytes encode samples 1–319 in low-nibble-first order, with the final high
+nibble zero. For each code, step, step/2 and step/4 are the magnitude thresholds
+with integer truncation. Reconstruction adds step/8 plus the selected terms,
+applies the code sign, saturates the predictor to signed 16 bits, and clamps the
+next index to 0–88. Firmware carries the index within a capture segment and
+starts a new capture at index 0. Each block supplies its own predictor and
+index for decoding after a gap or reordering. The decoder checks the exact
+format/size pair, authenticates, checks block shape, then updates audio replay.
+
+Setup HELLO continues to advertise `appProtocol=1` and `audio=P8AU/1`. The new
+host accepts legacy BLE PCM. Use a matched host for default ADPCM firmware.
+Build with `GPTW_BLE_AUDIO_ADPCM=0` to send PCM to a pre-extension BLE host.
+Keep the existing identity flags and pairing data when changing the codec build.
+
+| ATT MTU | PCM fragments | ADPCM fragments |
+| ---: | ---: | ---: |
+| 23 | 86 | 27 |
+| 185 | 5 | 2 |
+| 227 | 4 | 1 |
+| 247 | 3 | 1 |
+| 512 | 3 | 1 |
+
+At MTU 227 or higher the 224-byte ATT value (12 BTF + 212 P8AU) fits one
+notification. At 50 frames/s the application audio rate before BTF/ATT falls from
+275.2 to 84.8 kbps (69.2%). Validate the actual negotiated MTU and received
+sequence continuity with the target hardware. Existing lossy queue and gate
+behavior still applies.
+
 ## Runtime control modes
 
 After the authenticated version exchange and an accepted runtime grant, new
@@ -188,7 +234,10 @@ counted separately.
 
 The 10-second logs report negotiated mode, logical counts by traffic class,
 snapshot replacement/drop counts, retries, queue depth and high-water, send
-latency, ACK timing and BLE MTU/fragment counts where applicable. Desktop expiry
+latency, ACK timing and BLE MTU/fragment counts where applicable. BLE diagnostics
+also report capture/encode/enqueue counts by segment, completed notifications
+and transport drops by window, and host reassembly, inbox and playout counters.
+Desktop expiry
 distinguishes `transport_inactive` from `state_freshness`. Firmware reports its
 first failure before clearing session state. Host BLE send completion means the
 last GATT write completed. Firmware send completion means NimBLE accepted its
@@ -265,8 +314,8 @@ settle/discard and grant-boundary cleaning. The microphone rail is not switched.
 Compilation and unit tests do not establish hardware goodput or audio quality.
 Final Windows + Apple Silicon + XIAO acceptance must measure sustained 50 frames/s
 plus control/fragment overhead, actual MTU, drops, jitter, control latency and first
-usable capture (<200 ms target, <500 ms maximum when already ready). No reduced
-PCM rate, compression or Wi-Fi fallback is substituted if these fail. See the
+usable capture (<200 ms target, <500 ms maximum when already ready). Record
+observed loss as an unmet acceptance criterion. See the
 README's final acceptance checklist.
 
 ## Implementation validation (2026-12-03)

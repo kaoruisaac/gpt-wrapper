@@ -145,7 +145,10 @@ void publishAudio();
 void revoke(){
   const bool bleRuntime=record.transport==RuntimeTransport::Ble;
   const bool hadSession=authenticated||hn.length();
-  if(bleRuntime)clearBleQueues();
+  if(bleRuntime){
+    clearBleQueues();
+    logBleAudioTx(millis(),"session_end");
+  }
   rawHost=optimizedHost=false;
   optimizedOffers=0;
   controlStats={};
@@ -445,6 +448,7 @@ void updateNetwork(){
     if(record.transport==RuntimeTransport::Wifi)controlStats.tx[(int)Traffic::Audio]=audioSent-lastAudioSent;
     lastAudioSent=audioSent;
     logRuntimeStats(now);
+    if(record.transport==RuntimeTransport::Ble)reportBleCapture(true);
     controlStats={};controlStats.at=now;
   }
 }
@@ -541,6 +545,7 @@ void loop(){
         audioGate?true:runtimeInputInhibited?(now%WAKE_LED_PERIOD_MS<WAKE_LED_PERIOD_MS/2):
         wakeLedOn(now)?true:(authenticated&&versionOK)?(now%2000<80):(reconnectTick<100||(reconnectTick>=250&&reconnectTick<350));
   }
+  reportBleCapture(false);
   // BLE shutdown can wait for callbacks. Never hold their shared-state lock
   // across shutdown, reboot, or the loop's scheduling delay.
   if(stopProvision){

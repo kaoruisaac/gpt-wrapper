@@ -3,6 +3,7 @@ mod ble;
 mod ble_frame;
 mod control;
 mod host;
+mod ima_adpcm;
 mod lifecycle;
 #[cfg(target_os = "macos")]
 #[path = "platform/macos/audio.rs"]

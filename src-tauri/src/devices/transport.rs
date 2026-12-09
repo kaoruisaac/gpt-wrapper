@@ -1,5 +1,6 @@
 //! Native transports terminate at this boundary; the Host state machine is shared.
 use super::{
+    audio::AudioFormat,
     ble,
     ble_frame::{self, Decoder},
     host::HostState,
@@ -357,18 +358,24 @@ impl SnapshotInbox {
 }
 
 #[derive(Clone, Default)]
-struct AudioInbox(Arc<Mutex<VecDeque<Packet>>>);
+struct AudioInbox {
+    queue: Arc<Mutex<VecDeque<Packet>>>,
+    // Shared across BLE routes, matching the existing single mux inbox.
+    evictions: Arc<AtomicU64>,
+    age_drops: Arc<AtomicU64>,
+}
 impl AudioInbox {
     fn push(&self, p: Packet) {
-        if let Ok(mut q) = self.0.lock() {
+        if let Ok(mut q) = self.queue.lock() {
             if q.len() >= 4 {
                 q.pop_front();
+                self.evictions.fetch_add(1, Ordering::Relaxed);
             }
             q.push_back(p);
         }
     }
     fn pop(&self) -> Option<Packet> {
-        self.0.lock().ok()?.pop_front()
+        self.queue.lock().ok()?.pop_front()
     }
 }
 pub struct Mux {
@@ -522,7 +529,9 @@ impl Mux {
                             .lock()
                             .ok()
                             .and_then(|h| {
-                                h.ble_pairing.as_ref().filter(|p| p.terminal_error.is_none())
+                                h.ble_pairing
+                                    .as_ref()
+                                    .filter(|p| p.terminal_error.is_none())
                                     .map(|p| 300 * (1 + u64::from(p.attempts.min(2))))
                             })
                             .unwrap_or(300)
@@ -803,6 +812,10 @@ impl Mux {
                                     let mut rx_fragments = 0u32;
                                     let mut replacements = 0u32;
                                     let mut decode_drops = 0u64;
+                                    let mut audio_frames = [0u64; 2];
+                                    let mut audio_bytes = [0u64; 2];
+                                    let mut evictions = atx.evictions.load(Ordering::Relaxed);
+                                    let mut age_drops = atx.age_drops.load(Ordering::Relaxed);
                                     let ready_at = Instant::now();
                                     let receive_result = (|| -> Result<(), String> {
                                         while !stop.load(Ordering::SeqCst)
@@ -840,8 +853,17 @@ impl Mux {
                                                 }
                                             }
                                             if rx_at.elapsed() >= Duration::from_secs(10) {
-                                                eprintln!("[esp32-ble] rx_stats generation={generation} elapsed_ms={} rx={rx:?} fragments={rx_fragments} snapshot_replaced={replacements} decode_drops={} att_payload={}",
-                                                    rx_at.elapsed().as_millis(), decoder.drops - decode_drops, link.payload()?);
+                                                let total_evictions =
+                                                    atx.evictions.load(Ordering::Relaxed);
+                                                let total_age_drops =
+                                                    atx.age_drops.load(Ordering::Relaxed);
+                                                eprintln!("[esp32-ble] rx_stats generation={generation} elapsed_ms={} rx={rx:?} fragments={rx_fragments} snapshot_replaced={replacements} decode_drops={} att_payload={} audio_frames_pcm_adpcm={audio_frames:?} audio_bytes_pcm_adpcm={audio_bytes:?} mux_audio_evictions={} mux_audio_age_drops={}",
+                                                    rx_at.elapsed().as_millis(), decoder.drops - decode_drops, link.payload()?,
+                                                    total_evictions - evictions, total_age_drops - age_drops);
+                                                audio_frames = [0; 2];
+                                                audio_bytes = [0; 2];
+                                                evictions = total_evictions;
+                                                age_drops = total_age_drops;
                                                 rx_at = Instant::now();
                                                 rx = [0; 4];
                                                 rx_fragments = 0;
@@ -901,6 +923,14 @@ impl Mux {
                                                         }
                                                     }
                                                     (2, 2) => {
+                                                        if let Some(format) = AudioFormat::from_size(
+                                                            bytes.len(),
+                                                            Transport::Ble,
+                                                        ) {
+                                                            audio_frames[format as usize] += 1;
+                                                            audio_bytes[format as usize] +=
+                                                                bytes.len() as u64;
+                                                        }
                                                         rx[Traffic::Audio as usize] += 1;
                                                         atx.push(Packet {
                                                             endpoint: endpoint.clone(),
@@ -1156,6 +1186,11 @@ impl Mux {
                     QUEUE_AGE
                 }
             {
+                if audio {
+                    self.incoming_audio
+                        .age_drops
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 if !replaceable {
                     self.close_with_reason(&p.endpoint, "ble_control_rx_queue_deadline");
                 }
@@ -1220,7 +1255,10 @@ mod tests {
         assert!(!pairing.active_generation(Some(12)));
         pairing.fail_authentication();
         assert!(!pairing.active_generation(Some(13)));
-        assert_eq!(pairing.terminal_error, Some("ble_runtime_authentication_failed"));
+        assert_eq!(
+            pairing.terminal_error,
+            Some("ble_runtime_authentication_failed")
+        );
         assert_eq!(pairing.deadline - pairing.began, BLE_PAIRING_WINDOW);
     }
 

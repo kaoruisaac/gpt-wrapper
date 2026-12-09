@@ -3,6 +3,9 @@
 #include <driver/i2s_pdm.h>
 #include "audio_crypto.h"
 #include "audio_vectors.h"
+#if GPTW_BLE_AUDIO_ADPCM
+#include "adpcm_vectors.h"
+#endif
 
 // Writers use the control lock while provisioning is active. The worker only
 // reads snapshots and never touches mutable session Strings or controls.
@@ -17,11 +20,22 @@ struct AudioMetrics {
   bool exhausted=false, open=false, stable=false, quiet=false;
   uint32_t initErrors=0;
 };
+struct BleCaptureStats {
+  uint32_t generation=0, segment=0, startedAt=0, lastAt=0;
+  uint32_t captured=0, codecOk=0, codecFail=0, cryptoFail=0, bytes=0;
+  uint32_t queued=0, busy=0, rejected=0, firstSeq=0, lastSeq=0;
+};
+static BleCaptureStats bleCapture, bleCaptureFinished;
+static uint32_t bleCaptureSummaryOverwrites=0;
+static std::atomic<bool> bleCaptureSummaryReady{false};
 portMUX_TYPE audioMux = portMUX_INITIALIZER_UNLOCKED;
 AudioSnapshot audioShared;
 AudioMetrics audioMetrics;
 TaskHandle_t audioTask = nullptr;
 bool audioCryptoPassed = false;
+#if GPTW_BLE_AUDIO_ADPCM
+static bool bleAdpcmPassed = false;
+#endif
 uint32_t audioEdgeUs = 0;
 String audioSession;
 constexpr gpio_num_t PDM_CLK=GPIO_NUM_42, PDM_DATA=GPIO_NUM_41;
@@ -45,6 +59,48 @@ bool audioSelfTest() {
   if (!hexDecode("AABBCCDDEEFF00112233445566778899aabbccddeeff",context,22)) return false;
   return P8::derive(key,context,material) && !memcmp(material,VECTOR_MATERIAL,44) &&
       P8::encrypt(material,context,0,1,pcm,packet) && !memcmp(packet,VECTOR_PACKET,P8::PACKET);
+}
+
+#if GPTW_BLE_AUDIO_ADPCM
+static bool adpcmSelfTest() {
+  uint8_t pcm[P8::PCM], block[ImaAdpcm::BLOCK], packet[P8::ADPCM_PACKET], index=0;
+  uint8_t material[44];
+  for (size_t i=0; i<ImaAdpcm::SAMPLES; ++i) {
+    const uint16_t value = uint16_t(int32_t(i)*173-28000);
+    pcm[2*i]=uint8_t(value); pcm[2*i+1]=uint8_t(value>>8);
+  }
+  memcpy(material,VECTOR_MATERIAL,sizeof(material));
+  return ImaAdpcm::encode(pcm,index,block) &&
+      !memcmp(block,VECTOR_ADPCM_BLOCK,sizeof(block)) &&
+      P8::encryptAdpcm(material,VECTOR_PACKET+6,1,1,block,packet) &&
+      !memcmp(packet,VECTOR_ADPCM_PACKET,sizeof(packet));
+}
+#endif
+
+// Copy one completed capture on the main loop so the audio worker never logs per frame.
+static void logBleCapture(const BleCaptureStats &stats,const char *phase,uint32_t overwrites) {
+  if(!stats.captured)return;
+  Serial.printf("[BLE-AUDIO-CAPTURE] phase=%s generation=%u segment=%u from_ms=%u to_ms=%u elapsed_ms=%u codec=%s first_seq=%u last_seq=%u captured=%u codec_ok=%u codec_fail=%u crypto_fail=%u bytes=%u queued=%u busy=%u rejected=%u summary_overwrites=%u\n",
+    phase,stats.generation,stats.segment,stats.startedAt,stats.lastAt,uint32_t(stats.lastAt-stats.startedAt),
+    GPTW_BLE_AUDIO_ADPCM?"ima_adpcm":"pcm",stats.firstSeq,stats.lastSeq,stats.captured,stats.codecOk,stats.codecFail,
+    stats.cryptoFail,stats.bytes,stats.queued,stats.busy,stats.rejected,overwrites);
+}
+
+void reportBleCapture(bool periodic) {
+  if(!periodic&&!bleCaptureSummaryReady.load())return;
+  BleCaptureStats stats;
+  uint32_t overwrites=0;
+  portENTER_CRITICAL(&audioMux);
+  if(periodic)stats=bleCapture;
+  else if(bleCaptureFinished.captured){
+    stats=bleCaptureFinished;
+    bleCaptureFinished={};
+    bleCaptureSummaryReady=false;
+    overwrites=bleCaptureSummaryOverwrites;
+    bleCaptureSummaryOverwrites=0;
+  }
+  portEXIT_CRITICAL(&audioMux);
+  logBleCapture(stats,periodic?"active":"end",overwrites);
 }
 
 void publishAudio() {
@@ -141,6 +197,10 @@ void audioWorker(void *) {
   uint8_t pcm[640], packet[P8::PACKET];
   uint32_t generation=0, attemptedEpoch=0, lastEpoch=0;
   uint64_t sequence=0;
+#if GPTW_BLE_AUDIO_ADPCM
+  uint8_t adpcmIndex=0;
+#endif
+  bool bleCaptureActive=false;
   bool socketReady=false, enabled=false, quiet, gateWasOpen=false;
   unsigned settleFrames=0;
   portENTER_CRITICAL(&audioMux); quiet=audioMetrics.quiet; portEXIT_CRITICAL(&audioMux);
@@ -151,6 +211,15 @@ void audioWorker(void *) {
     const bool requested=captureStillAllowed(before);
     const bool newGeneration=before.generation!=generation;
     const bool newSegment=newGeneration || before.epoch!=attemptedEpoch;
+    if (bleCaptureActive && (!requested || newSegment || !before.gate)) {
+      portENTER_CRITICAL(&audioMux);
+      if(bleCaptureFinished.captured)++bleCaptureSummaryOverwrites;
+      bleCaptureFinished=bleCapture;
+      bleCaptureSummaryReady=true;
+      bleCapture={};
+      portEXIT_CRITICAL(&audioMux);
+      bleCaptureActive=false;
+    }
     if (!requested || newSegment || !enabled) {
       if (!quiet) {
         if (socketReady) audioUdp.stop();
@@ -183,6 +252,9 @@ void audioWorker(void *) {
 
       quiet=false;
       attemptedEpoch=before.epoch;
+#if GPTW_BLE_AUDIO_ADPCM
+      adpcmIndex=0;
+#endif
       const esp_err_t result=startPdm(channel);
       enabled=result==ESP_OK;
       if (!enabled) {
@@ -231,16 +303,56 @@ void audioWorker(void *) {
       portENTER_CRITICAL(&audioMux); ++audioMetrics.sendErrors; portEXIT_CRITICAL(&audioMux);
       vTaskDelay(pdMS_TO_TICKS(20)); continue;
     }
-    // Allocate once even if encryption/send fails; IV is never reused.
-    if (!P8::encrypt(current.material,current.device,sequence++,current.epoch,pcm,packet)) {
-      portENTER_CRITICAL(&audioMux); ++audioMetrics.cryptoErrors; portEXIT_CRITICAL(&audioMux);
+    // Allocate once even if encoding, encryption or send fails; IV is never reused.
+    const uint64_t frameSequence=sequence++;
+    if(current.ble){
+      bool encoded=true;
+      bool encrypted=false;
+#if GPTW_BLE_AUDIO_ADPCM
+      uint8_t block[ImaAdpcm::BLOCK];
+      encoded=bleAdpcmPassed && ImaAdpcm::encode(pcm,adpcmIndex,block);
+      if(encoded)encrypted=P8::encryptAdpcm(current.material,current.device,frameSequence,current.epoch,block,packet);
+#else
+      encrypted=P8::encrypt(current.material,current.device,frameSequence,current.epoch,pcm,packet);
+#endif
+      const auto result=encrypted ? bleQueueAudio(packet,P8::BLE_PACKET,generation,current.epoch) : BleAudioEnqueue::Rejected;
+      const uint32_t now=millis();
+      portENTER_CRITICAL(&audioMux);
+      if(!bleCaptureActive){
+        bleCapture.generation=generation;
+        bleCapture.segment=current.epoch;
+        bleCapture.startedAt=now;
+        bleCapture.firstSeq=uint32_t(frameSequence);
+        bleCaptureActive=true;
+      }
+      bleCapture.lastAt=now;
+      bleCapture.lastSeq=uint32_t(frameSequence);
+      ++bleCapture.captured;
+      if(encoded)++bleCapture.codecOk;
+      else ++bleCapture.codecFail;
+      if(encrypted){
+        bleCapture.bytes+=P8::BLE_PACKET;
+        if(result==BleAudioEnqueue::Queued){
+          ++bleCapture.queued;
+          ++audioMetrics.sent;
+          const uint32_t elapsed=micros()-began;
+          if(elapsed>audioMetrics.maxFrameUs)audioMetrics.maxFrameUs=elapsed;
+          if(lastEpoch!=current.epoch){audioMetrics.firstFrameUs=micros()-current.edgeUs;lastEpoch=current.epoch;}
+        }else{
+          if(result==BleAudioEnqueue::Busy)++bleCapture.busy;
+          else ++bleCapture.rejected;
+          ++audioMetrics.sendErrors;
+        }
+      }else{
+        if(encoded)++bleCapture.cryptoFail;
+        ++audioMetrics.cryptoErrors;
+      }
+      portEXIT_CRITICAL(&audioMux);
       continue;
     }
-    if(current.ble){
-      bool ok=bleQueueAudio(packet,sizeof(packet),generation,current.epoch);
-      portENTER_CRITICAL(&audioMux);
-      if(ok){++audioMetrics.sent;uint32_t elapsed=micros()-began;if(elapsed>audioMetrics.maxFrameUs)audioMetrics.maxFrameUs=elapsed;if(lastEpoch!=current.epoch){audioMetrics.firstFrameUs=micros()-current.edgeUs;lastEpoch=current.epoch;}}else ++audioMetrics.sendErrors;
-      portEXIT_CRITICAL(&audioMux);continue;
+    if (!P8::encrypt(current.material,current.device,frameSequence,current.epoch,pcm,packet)) {
+      portENTER_CRITICAL(&audioMux); ++audioMetrics.cryptoErrors; portEXIT_CRITICAL(&audioMux);
+      continue;
     }
     IPAddress target(current.ip[0],current.ip[1],current.ip[2],current.ip[3]);
     if (!audioUdp.beginPacket(target,3333) || audioUdp.write(packet,sizeof(packet))!=sizeof(packet)) {
@@ -269,6 +381,12 @@ void startAudio() {
   audioCryptoPassed=audioSelfTest();
   Serial.println(audioCryptoPassed ? "AUDIO_CRYPTO_SELFTEST PASS" : "AUDIO_DEGRADED crypto selftest FAIL (muted)");
   if (!audioCryptoPassed) return;
+#if GPTW_BLE_AUDIO_ADPCM
+  bleAdpcmPassed=adpcmSelfTest();
+  Serial.println(bleAdpcmPassed ? "BLE_AUDIO_CODEC IMA_ADPCM SELFTEST PASS" : "BLE_AUDIO_CODEC IMA_ADPCM SELFTEST FAIL (BLE audio muted)");
+#else
+  Serial.println("BLE_AUDIO_CODEC PCM");
+#endif
   if (xTaskCreatePinnedToCore(audioWorker,"p8-audio",8192,nullptr,1,&audioTask,0)!=pdPASS)
     Serial.println("AUDIO_DEGRADED task allocation failed; controls continue");
 }

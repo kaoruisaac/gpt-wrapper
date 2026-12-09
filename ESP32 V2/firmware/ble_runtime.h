@@ -1,6 +1,7 @@
 #pragma once
 // BTF/1 runtime uses the Arduino core's ESP32-S3 NimBLE stack, only after WiFiProv deinit.
 #include <esp_bt.h>
+#include "audio_crypto.h"
 #include <host/ble_gatt.h>
 #include <host/ble_gap.h>
 #include <host/ble_hs.h>
@@ -173,6 +174,7 @@ struct BleAssembly {uint32_t id=0;uint16_t size=0,used=0;uint8_t count=0,index=0
 BleAssembly bleAssembly;
 void revoke();
 bool bleAudioAllowed(uint32_t generation,uint32_t epoch);
+static uint32_t bleAudioNotifyDrops=0,bleAudioCanceled=0,bleAudioSentBytes=0;
 void clearBleQueues(bool resetIds=false){
   if(bleRx)xQueueReset(bleRx);if(bleControlQueue)xQueueReset(bleControlQueue);if(bleAudioQueue)xQueueReset(bleAudioQueue);
   if(bleUrgentQueue)xQueueReset(bleUrgentQueue);
@@ -180,6 +182,7 @@ void clearBleQueues(bool resetIds=false){
   bleUrgentRun=0;
   bleQueueHigh=bleOldest=0;
   bleAudioInFlight=false;
+  if(bleAudioPending.size)++bleAudioCanceled;
   bleControlPending.size=bleAudioPending.size=0;bleControlOffset=bleAudioOffset=0;bleControlIndex=bleAudioIndex=0;
   if(bleAssembly.id)bleLastRxId=max(bleLastRxId,bleAssembly.id);bleAssembly={};if(resetIds){bleLastRxId=0;bleFrameId=0;}
 }
@@ -239,12 +242,17 @@ bool bleSendControl(const String &packet,Traffic kind,uint32_t ticket){
   bleQueueHigh=max(bleQueueHigh,uint32_t(uxQueueMessagesWaiting(bleControlQueue)+uxQueueMessagesWaiting(bleUrgentQueue)));
   return true;
 }
-bool bleQueueAudio(const uint8_t *packet,size_t size,uint32_t generation,uint32_t epoch){
-  if(!bleAudioQueue||size!=688||!runtimeTransportReady()||!bleAudioAllowed(generation,epoch))return false;
+enum class BleAudioEnqueue { Queued, Busy, Rejected };
+BleAudioEnqueue bleQueueAudio(const uint8_t *packet,size_t size,uint32_t generation,uint32_t epoch){
+  if(!bleAudioQueue||size!=P8::BLE_PACKET||!runtimeTransportReady()||!bleAudioAllowed(generation,epoch))
+    return BleAudioEnqueue::Rejected;
   BleMessage message;message.generation=bleGeneration.load();message.epoch=epoch;message.size=size;message.traffic=Traffic::Audio;memcpy(message.bytes,packet,size);
   // One whole encrypted frame at most, including the message currently fragmenting.
-  bool expected=false;if(!bleAudioInFlight.compare_exchange_strong(expected,true))return false;
-  if(xQueueSend(bleAudioQueue,&message,0)==pdTRUE)return true;bleAudioInFlight=false;return false;
+  bool expected=false;
+  if(!bleAudioInFlight.compare_exchange_strong(expected,true))return BleAudioEnqueue::Busy;
+  if(xQueueSend(bleAudioQueue,&message,0)==pdTRUE)return BleAudioEnqueue::Queued;
+  bleAudioInFlight=false;
+  return BleAudioEnqueue::Rejected;
 }
 enum class RuntimeBleState { Off, Synchronizing, Running, Failed };
 RuntimeBleState runtimeBleState=RuntimeBleState::Off;
@@ -645,10 +653,11 @@ void serviceRuntimeBle(){
     uint16_t &offset=control?bleControlOffset:bleAudioOffset;uint8_t &index=control?bleControlIndex:bleAudioIndex;
     uint32_t id=control?bleControlId:bleAudioId;
     if(message.generation!=bleGeneration.load()||(!control&&!bleAudioAllowed(0,message.epoch))){
-      message.size=0;offset=0;if(!control)bleAudioInFlight=false;++bleDrops;continue;
+      message.size=0;offset=0;if(!control){bleAudioInFlight=false;++bleAudioCanceled;}++bleDrops;continue;
     }
     uint16_t capacity=control?bleControlCapacity:bleAudioCapacity;
     if(capacity+15>runtimeMtu.load()){
+      if(!control)++bleAudioCanceled;
       if(control&&!optional)markBleFault(BleFault::Mtu);
       else {message.size=0;if(!control)bleAudioInFlight=false;++bleDrops;}
       return;
@@ -659,6 +668,7 @@ void serviceRuntimeBle(){
     os_mbuf *buffer=ble_hs_mbuf_from_flat(frame,length+12);
     const int result=buffer?ble_gatts_notify_custom(runtimeConn.load(),control?runtimeControlHandle:runtimeAudioHandle,buffer):BLE_HS_ENOMEM;
     if(result!=0){
+      if(!control)++bleAudioNotifyDrops;
       // Retry buffer pressure within the current message deadline; NimBLE owns the mbuf.
       if(control&&(result==BLE_HS_ENOMEM||result==BLE_HS_EBUSY))return;
       if(control||result==BLE_HS_ENOTCONN)markBleFault(BleFault::Notify,result);
@@ -668,6 +678,7 @@ void serviceRuntimeBle(){
     ++bleFragments[(int)message.traffic];
     ++index;offset+=length;
     if(offset==message.size){
+      if(!control)bleAudioSentBytes+=message.size;
       message.size=0;offset=0;++bleSent;
       ++controlStats.tx[(int)message.traffic];
       if(control){
@@ -677,6 +688,16 @@ void serviceRuntimeBle(){
       }else bleAudioInFlight=false;
     }
   }
+}
+void logBleAudioTx(uint32_t now,const char *phase){
+  const uint32_t frames=controlStats.tx[(int)Traffic::Audio];
+  const uint32_t fragments=bleFragments[(int)Traffic::Audio];
+  if(frames||fragments||bleAudioNotifyDrops||bleAudioCanceled){
+    Serial.printf("[BLE-AUDIO-TX] phase=%s ms=%u elapsed_ms=%u generation=%u frames=%u bytes=%u fragments=%u notify_failures=%u canceled=%u mtu=%u\n",
+      phase,now,uint32_t(now-controlStats.at),bleGeneration.load(),frames,bleAudioSentBytes,
+      fragments,bleAudioNotifyDrops,bleAudioCanceled,runtimeMtu.load());
+  }
+  bleAudioNotifyDrops=bleAudioCanceled=bleAudioSentBytes=bleFragments[(int)Traffic::Audio]=0;
 }
 void logRuntimeStats(uint32_t now){
   unsigned depth=0;
@@ -689,6 +710,7 @@ void logRuntimeStats(uint32_t now){
     controlStats.replaced,controlStats.drops+bleDrops,controlStats.retries,depth,bleQueueHigh,bleOldest,
     controlStats.sendMax,controlStats.ackMax,record.transport==RuntimeTransport::Ble?runtimeMtu.load():0,
     bleFragments[0],bleFragments[1],bleFragments[2],bleFragments[3],uint32_t(now-lastAck),uint32_t(now-lastG));
+  if(record.transport==RuntimeTransport::Ble)logBleAudioTx(now,"window");
   bleQueueHigh=depth;bleOldest=0;bleDrops=0;
   for(auto &count:bleFragments)count=0;
 }

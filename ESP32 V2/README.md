@@ -39,6 +39,14 @@ Wi-Fi's existing modem-sleep behavior is preserved. Radio stop failure aborts
 sleep. Hardware throughput, first-frame latency and power behavior still need the
 one final manual acceptance below; a successful build is not hardware acceptance.
 
+ESP32 V2 BLE defaults to IMA ADPCM, with 320 samples per 20 ms P8AU/1
+packet. Use a host with format 2 support. The host also accepts existing BLE
+PCM firmware. Wi-Fi continues to use the original PCM packets. For a BLE PCM
+rollback, append `-DGPTW_BLE_AUDIO_ADPCM=0` to the value of
+`--build-property "compiler.cpp.extra_flags=…"` on the direct CLI build, keeping
+the flags of the installed BLE identity. Upload that build directory directly
+to preserve the selected flags. See [P8AU/1 audio formats](TRANSPORT_PROTOCOL.md#p8au1-audio-formats).
+
 ### Build and upload 0.9.1
 
 From the repository root on Windows or macOS:
@@ -91,7 +99,9 @@ $port = 'COM_REPLACE_WITH_VERIFIED_PORT'
 Do not erase flash. Confirm this is the XIAO ESP32S3 Sense before upload; retain
 USB CDC flags, pins and existing NVS. If needed, hold BOOT while plugging in USB,
 release it, then identify the resulting port again. Verify USB logs report firmware
-0.9.1 and `AUDIO_CRYPTO_SELFTEST PASS`.
+0.9.1 and `AUDIO_CRYPTO_SELFTEST PASS`. The default build also reports
+`BLE_AUDIO_CODEC IMA_ADPCM SELFTEST PASS`. The PCM rollback reports
+`BLE_AUDIO_CODEC PCM`.
 On macOS the equivalent CLI is `arduino-cli` with the same FQBN and a verified
 `/dev/cu.usbmodem…` port. For rollback, follow the pairing-preserving steps in
 [Storage and downgrade](TRANSPORT_PROTOCOL.md#storage-and-downgrade).

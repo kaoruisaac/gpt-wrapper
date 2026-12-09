@@ -200,8 +200,10 @@ runtime transport on Windows and macOS Apple Silicon. Add Device uses BLE
 Security-1 and physical confirmation, then preselects BLE on capable firmware;
 Wi-Fi keeps its scan/manual/password-consent flow. BLE runtime needs no SSID,
 router, IP address or host Wi-Fi. Only the selected, committed and authenticated
-pair can control the app; the P8AU virtual-microphone bridge, PCM specification and
-all existing button behavior are shared. No hotspot or automatic fallback is added.
+pair can control the app. The P8AU virtual-microphone bridge and existing button
+behavior are shared. ESP32 V2 sends IMA ADPCM over BLE with the matching host,
+and the original PCM over Wi-Fi. The new host also accepts legacy BLE PCM.
+No hotspot or automatic fallback is added.
 See [V2 build, migration, upload and final acceptance](ESP32%20V2/README.md) and
 [the transport protocol](ESP32%20V2/TRANSPORT_PROTOCOL.md). Existing V2 Wi-Fi pairs
 load without re-pairing. Dual-transport real-hardware acceptance is pending;

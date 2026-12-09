@@ -1,10 +1,7 @@
 //! P8AU and a bounded, fail-closed WASAPI/CoreAudio bridge. No PCM is persisted or logged.
-use super::{control::Replay, wire::unhex};
+use super::{control::Replay, ima_adpcm, store::Transport, wire::unhex};
 use crate::audio_diagnostics as diagnostics;
-use aes_gcm::{
-    aead::{Aead, Payload},
-    Aes256Gcm, KeyInit, Nonce,
-};
+use aes_gcm::{aead::AeadInPlace, Aes256Gcm, KeyInit, Nonce, Tag};
 #[cfg(windows)]
 use cpal::traits::HostTrait;
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -14,13 +11,38 @@ use sha2::Sha256;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
+
+const HEADER: usize = 32;
+const TAG: usize = 16;
+const PCM: usize = 640;
+pub(super) const PCM_PACKET: usize = HEADER + PCM + TAG;
+pub(super) const ADPCM_PACKET: usize = HEADER + ima_adpcm::BLOCK + TAG;
+
+#[derive(Clone, Copy)]
+pub(super) enum AudioFormat {
+    Pcm = 0,
+    Adpcm = 1,
+}
+impl AudioFormat {
+    pub(super) fn from_size(size: usize, transport: Transport) -> Option<Self> {
+        match size {
+            PCM_PACKET => Some(Self::Pcm),
+            ADPCM_PACKET if transport == Transport::Ble => Some(Self::Adpcm),
+            _ => None,
+        }
+    }
+
+    fn wire(self) -> u8 {
+        self as u8 + 1
+    }
+}
 
 pub struct Codec {
     cipher: Aes256Gcm,
@@ -47,9 +69,15 @@ impl Codec {
             replay: Replay::default(),
         })
     }
-    pub fn decode(&mut self, packet: &[u8], segment: u32) -> Option<(u64, [f32; 320])> {
-        if packet.len() != 688
-            || &packet[..6] != b"P8AU\x01\x01"
+    fn decode(
+        &mut self,
+        packet: &[u8],
+        segment: u32,
+        transport: Transport,
+    ) -> Option<(u64, AudioFormat, [f32; 320])> {
+        let format = AudioFormat::from_size(packet.len(), transport)?;
+        if &packet[..5] != b"P8AU\x01"
+            || packet[5] != format.wire()
             || packet[6..12] != self.device
             || packet[12..20] != self.material[36..44]
             || u32::from_be_bytes(packet[28..32].try_into().ok()?) != segment
@@ -64,29 +92,97 @@ impl Codec {
         let mut iv = [0; 12];
         iv[..4].copy_from_slice(&self.material[32..36]);
         iv[4..].copy_from_slice(&packet[20..28]);
-        let mut plain = self
-            .cipher
-            .decrypt(
+        let tag_at = packet.len() - TAG;
+        let mut plaintext = Zeroizing::new([0; PCM]);
+        let plain = &mut plaintext[..tag_at - HEADER];
+        plain.copy_from_slice(&packet[HEADER..tag_at]);
+        self.cipher
+            .decrypt_in_place_detached(
                 Nonce::from_slice(&iv),
-                Payload {
-                    msg: &packet[32..],
-                    aad: &packet[..32],
-                },
+                &packet[..HEADER],
+                plain,
+                Tag::from_slice(&packet[tag_at..]),
             )
             .ok()?;
-        // Authentication must precede replay mutation, including invalid-tag packets.
-        if !self.replay.accept(seq) {
-            plain.zeroize();
-            return None;
-        }
         let mut pcm = [0.; 320];
-        for (o, b) in pcm.iter_mut().zip(plain.chunks_exact(2)) {
-            *o = i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.;
+        match format {
+            AudioFormat::Pcm => {
+                for (out, bytes) in pcm.iter_mut().zip(plain.chunks_exact(2)) {
+                    *out = i16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 32768.;
+                }
+            }
+            AudioFormat::Adpcm => {
+                let samples = Zeroizing::new(ima_adpcm::decode(plain)?);
+                for (out, sample) in pcm.iter_mut().zip(samples.iter()) {
+                    *out = *sample as f32 / 32768.;
+                }
+            }
         }
-        plain.zeroize();
-        Some((seq, pcm))
+        // An invalid tag or malformed block cannot consume a sequence.
+        self.replay.accept(seq).then_some((seq, format, pcm))
     }
 }
+static CALLBACK_LOCK_MISSES: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+struct BleSegmentStats {
+    generation: u64,
+    segment: u32,
+    opened: Instant,
+    closed: Option<Instant>,
+    first_frame: Option<Instant>,
+    last_frame: Option<Instant>,
+    first_playout: Option<Instant>,
+    range: Option<(u64, u64)>,
+    authenticated: [u64; 2],
+    decode_drops: u64,
+    reordered: u64,
+    late: u64,
+    underruns: u64,
+    lock_misses: u64,
+}
+
+impl BleSegmentStats {
+    fn record(&mut self, seq: u64, format: AudioFormat, late: bool) {
+        let now = Instant::now();
+        self.first_frame.get_or_insert(now);
+        self.last_frame = Some(now);
+        if let Some((min, max)) = self.range {
+            self.reordered += u64::from(seq < max);
+            self.range = Some((min.min(seq), max.max(seq)));
+        } else {
+            self.range = Some((seq, seq));
+        }
+        self.authenticated[format as usize] += 1;
+        self.late += u64::from(late);
+    }
+
+    fn log(self, phase: &str, underruns: u64, misses: u64, overwritten: u64) {
+        let elapsed = |at: Instant| at.duration_since(self.opened).as_millis();
+        let missing = self.range.map_or(0, |(lo, hi)| {
+            (hi - lo + 1).saturating_sub(self.authenticated.iter().sum())
+        });
+        diagnostics::log(
+            "bleAudioSegment",
+            json!({
+                "phase": phase, "generation": self.generation, "segment": self.segment,
+                "elapsedMs": elapsed(self.closed.unwrap_or_else(Instant::now)),
+                "firstFrameMs": self.first_frame.map(elapsed),
+                "lastFrameMs": self.last_frame.map(elapsed),
+                "firstPlayoutMs": self.first_playout.map(elapsed),
+                "firstSequence": self.range.map(|(lo, _)| lo),
+                "lastSequence": self.range.map(|(_, hi)| hi),
+                "pcm": self.authenticated[AudioFormat::Pcm as usize],
+                "adpcm": self.authenticated[AudioFormat::Adpcm as usize],
+                "decodeDrops": self.decode_drops, "sequenceHoles": missing,
+                "reordered": self.reordered, "playoutLate": self.late,
+                "underruns": underruns, "callbackLockMisses": misses,
+                "summariesOverwritten": overwritten,
+            }),
+        );
+    }
+}
+
 pub struct Bridge {
     pub status: String,
     pub route_label: Option<String>,
@@ -113,6 +209,9 @@ pub struct Bridge {
     pub square_sum: f64,
     pub sample_count: u64,
     rendered_frames: u64,
+    ble_segment: Option<BleSegmentStats>,
+    ble_completed: Option<BleSegmentStats>,
+    ble_summary_overwrites: u64,
 }
 impl Default for Bridge {
     fn default() -> Self {
@@ -142,6 +241,9 @@ impl Default for Bridge {
             square_sum: 0.,
             sample_count: 0,
             rendered_frames: 0,
+            ble_segment: None,
+            ble_completed: None,
+            ble_summary_overwrites: 0,
         }
     }
 }
@@ -171,11 +273,27 @@ impl Bridge {
         self.expected = None;
         self.limiter = 1.;
     }
+    fn finish_ble_summary(&mut self) {
+        if let Some(mut stats) = self.ble_segment.take() {
+            stats.closed = Some(Instant::now());
+            stats.underruns = self.underruns - stats.underruns;
+            stats.lock_misses = CALLBACK_LOCK_MISSES.load(Ordering::Relaxed) - stats.lock_misses;
+            self.ble_summary_overwrites += u64::from(self.ble_completed.replace(stats).is_some());
+        }
+    }
     pub fn close(&mut self) {
+        self.finish_ble_summary();
         self.gate = false;
         self.clear();
     }
-    pub fn permission(&mut self, token: &str, segment: u32, permit: bool, seen: Instant) {
+    pub fn permission(
+        &mut self,
+        token: &str,
+        segment: u32,
+        permit: bool,
+        seen: Instant,
+        ble_generation: Option<u64>,
+    ) {
         if self.token != token || self.segment != segment {
             self.close();
             self.target = self.next_target;
@@ -191,6 +309,29 @@ impl Bridge {
                 self.os_epoch = super::workstation::generation();
             }
             self.gate = self.ready();
+            if diagnostics::enabled() {
+                if !self.gate {
+                    // Retain the existing queue behavior if readiness changed here.
+                    self.finish_ble_summary();
+                } else if let Some(generation) = ble_generation {
+                    self.ble_segment.get_or_insert_with(|| BleSegmentStats {
+                        generation,
+                        segment,
+                        opened: Instant::now(),
+                        closed: None,
+                        first_frame: None,
+                        last_frame: None,
+                        first_playout: None,
+                        range: None,
+                        authenticated: [0; 2],
+                        decode_drops: 0,
+                        reordered: 0,
+                        late: 0,
+                        underruns: self.underruns,
+                        lock_misses: CALLBACK_LOCK_MISSES.load(Ordering::Relaxed),
+                    });
+                }
+            }
         }
     }
     pub fn audio_stalled(&self) -> bool {
@@ -198,17 +339,24 @@ impl Bridge {
             && self.gate_opened.elapsed() > Duration::from_millis(700)
             && self.last_audio.elapsed() > Duration::from_millis(700)
     }
-    pub fn receive(&mut self, codec: &mut Codec, packet: &[u8]) {
+    pub fn receive(&mut self, codec: &mut Codec, packet: &[u8], transport: Transport) {
         if !self.gate || !self.ready() || self.control_seen.elapsed() > Duration::from_secs(2) {
             self.close();
             return;
         }
-        let Some((seq, pcm)) = codec.decode(packet, self.segment) else {
+        let Some((seq, format, pcm)) = codec.decode(packet, self.segment, transport) else {
             self.rejected += 1;
+            if let Some(stats) = self.ble_segment.as_mut() {
+                stats.decode_drops += 1;
+            }
             self.clear();
             return;
         };
-        if self.expected.is_some_and(|e| seq < e) {
+        let late = self.expected.is_some_and(|e| seq < e);
+        if let Some(stats) = self.ble_segment.as_mut() {
+            stats.record(seq, format, late);
+        }
+        if late {
             return;
         }
         if self.expected.is_some_and(|e| seq > e + 12) || self.queue.len() >= 12 {
@@ -243,6 +391,9 @@ impl Bridge {
                 return 0.;
             }
             self.expected = self.queue.first_key_value().map(|(&seq, _)| seq);
+            if let Some(stats) = self.ble_segment.as_mut() {
+                stats.first_playout.get_or_insert_with(Instant::now);
+            }
         }
         let seq = self.expected.unwrap();
         self.expected = Some(seq + 1);
@@ -336,22 +487,44 @@ pub fn start(shared: Arc<Mutex<Bridge>>, stop: Arc<AtomicBool>) {
                 }
             }
             if diagnostics::enabled() {
-                let change = shared.lock().ok().and_then(|b| {
-                    if last_status == b.status {
-                        return None;
-                    }
-                    last_status.clone_from(&b.status);
-                    Some(
-                        json!({"status": b.status, "elapsedMs": opened.elapsed().as_millis(),
-                        "bridge": b.diagnostic_summary()}),
-                    )
-                });
+                let (finished, change) = shared.lock().ok().map(|mut b| {
+                    let finished = b.ble_completed.take()
+                        .map(|stats| (stats, std::mem::take(&mut b.ble_summary_overwrites)));
+                    let change = if last_status == b.status {
+                        None
+                    } else {
+                        last_status.clone_from(&b.status);
+                        Some(json!({"status": b.status, "elapsedMs": opened.elapsed().as_millis(),
+                            "bridge": b.diagnostic_summary()}))
+                    };
+                    (finished, change)
+                }).unwrap_or_default();
+                if let Some((stats, overwritten)) = finished {
+                    stats.log("end", stats.underruns, stats.lock_misses, overwritten);
+                }
                 if let Some(change) = change {
                     diagnostics::log("bridgeState", change);
                 }
             }
             if logged.elapsed() >= Duration::from_secs(10) {
                 logged = Instant::now();
+                if diagnostics::enabled() {
+                    let active = shared.lock().ok().and_then(|b| {
+                        Some((
+                            b.ble_segment?,
+                            b.underruns,
+                            CALLBACK_LOCK_MISSES.load(Ordering::Relaxed),
+                        ))
+                    });
+                    if let Some((stats, underruns, lock_misses)) = active {
+                        stats.log(
+                            "active",
+                            underruns - stats.underruns,
+                            lock_misses - stats.lock_misses,
+                            0,
+                        );
+                    }
+                }
                 let summary = shared.lock().ok().and_then(|b| {
                     if b.valid == last_valid { return None; }
                     last_valid = b.valid;
@@ -453,6 +626,7 @@ fn open(shared: Arc<Mutex<Bridge>>) -> Result<(cpal::Stream, Option<String>), &'
         channels: usize,
     ) -> Result<cpal::Stream, &'static str> {
         let failed = shared.clone();
+        let log_lock_misses = diagnostics::enabled();
         device
             .build_output_stream(
                 config,
@@ -485,6 +659,8 @@ fn open(shared: Arc<Mutex<Bridge>>) -> Result<(cpal::Stream, Option<String>), &'
                                 *sample = T::from_sample(v);
                             }
                         }
+                    } else if log_lock_misses {
+                        CALLBACK_LOCK_MISSES.fetch_add(1, Ordering::Relaxed);
                     }
                 },
                 move |_| {
@@ -568,9 +744,9 @@ mod tests {
         assert_eq!(super::super::wire::hex(&c.material),"6d65cb0acfe465ea34a0e867459ab7c6344954fd7e28def83e183d9a729c50e319d18a4cd8ccd9ef30ecf20c");
         let mut corrupt = packet.clone();
         corrupt[687] ^= 1;
-        assert!(c.decode(&corrupt, 1).is_none());
-        assert!(c.decode(&packet, 2).is_none());
-        let (_, samples) = c.decode(&packet, 1).unwrap();
+        assert!(c.decode(&corrupt, 1, Transport::Wifi).is_none());
+        assert!(c.decode(&packet, 2, Transport::Wifi).is_none());
+        let (_, _, samples) = c.decode(&packet, 1, Transport::Wifi).unwrap();
         let expected = unhex(f["pcm"].as_str().unwrap(), 640).unwrap();
         for (sample, bytes) in samples.iter().zip(expected.chunks_exact(2)) {
             assert_eq!(
@@ -583,8 +759,181 @@ mod tests {
             super::super::wire::hex(&Sha256::digest(&packet)),
             f["sha256"].as_str().unwrap()
         );
-        assert!(c.decode(&packet, 1).is_none());
+        assert!(c.decode(&packet, 1, Transport::Wifi).is_none());
     }
+    fn adpcm_fixture() -> Value {
+        serde_json::from_str(include_str!("../../tests/fixtures/p8au-adpcm.json")).unwrap()
+    }
+
+    fn fixture_codec() -> Codec {
+        Codec::new(
+            &(0u8..32).collect::<Vec<_>>(),
+            "AABBCCDDEEFF",
+            "0011223344556677",
+            "8899aabbccddeeff",
+        )
+        .unwrap()
+    }
+
+    // Construct authenticated failure cases for an isolated decoder each time.
+    fn authenticated_packet(
+        codec: &Codec,
+        format: u8,
+        seq: u64,
+        segment: u32,
+        plain: &[u8],
+    ) -> Vec<u8> {
+        let mut header = *b"P8AU\x01\x00__________________________";
+        header[5] = format;
+        header[6..12].copy_from_slice(&codec.device);
+        header[12..20].copy_from_slice(&codec.material[36..44]);
+        header[20..28].copy_from_slice(&seq.to_be_bytes());
+        header[28..32].copy_from_slice(&segment.to_be_bytes());
+        let mut iv = [0; 12];
+        iv[..4].copy_from_slice(&codec.material[32..36]);
+        iv[4..].copy_from_slice(&header[20..28]);
+        let mut out = header.to_vec();
+        out.extend_from_slice(plain);
+        let tag = codec
+            .cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&iv), &header, &mut out[32..])
+            .unwrap();
+        out.extend_from_slice(&tag);
+        out
+    }
+
+    #[test]
+    fn adpcm_known_answer_and_transport_binding() {
+        use sha2::Digest;
+        let f = adpcm_fixture();
+        let packet = unhex(f["packet"].as_str().unwrap(), ADPCM_PACKET).unwrap();
+        let expected = unhex(f["vectors"][0]["decoded"].as_str().unwrap(), PCM).unwrap();
+        let mut codec = fixture_codec();
+        // Valid ciphertext still cannot cross into the Wi-Fi codec path.
+        assert!(codec.decode(&packet, 1, Transport::Wifi).is_none());
+        let (seq, format, samples) = codec.decode(&packet, 1, Transport::Ble).unwrap();
+        assert_eq!(seq, 1);
+        assert!(matches!(format, AudioFormat::Adpcm));
+        assert_eq!(samples.len() * 1000 / 16000, 20);
+        for (sample, bytes) in samples.iter().zip(expected.chunks_exact(2)) {
+            assert_eq!(
+                *sample,
+                i16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 32768.
+            );
+        }
+        assert_eq!(
+            super::super::wire::hex(&Sha256::digest(&packet)),
+            f["sha256"]
+        );
+        let f: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/p8au.json")).unwrap();
+        let legacy = unhex(f["packet"].as_str().unwrap(), PCM_PACKET).unwrap();
+        let (seq, format, legacy_samples) = codec.decode(&legacy, 1, Transport::Ble).unwrap();
+        assert_eq!(seq, 0);
+        assert!(matches!(format, AudioFormat::Pcm));
+        assert_eq!(legacy_samples.len(), samples.len());
+    }
+
+    #[test]
+    fn adpcm_rejects_invalid_packets_without_poisoning_replay() {
+        let f = adpcm_fixture();
+        let packet = unhex(f["packet"].as_str().unwrap(), ADPCM_PACKET).unwrap();
+        for field in [0, 4, 5, 6, 12, 31, 32, ADPCM_PACKET - 1] {
+            let mut codec = fixture_codec();
+            let mut bad = packet.clone();
+            bad[field] ^= 1;
+            assert!(
+                codec.decode(&bad, 1, Transport::Ble).is_none(),
+                "byte {field}"
+            );
+            assert!(codec.decode(&packet, 1, Transport::Ble).is_some());
+        }
+        let mut codec = fixture_codec();
+        assert!(codec
+            .decode(&packet[..ADPCM_PACKET - 1], 1, Transport::Ble)
+            .is_none());
+        assert!(codec.decode(&packet, 2, Transport::Ble).is_none());
+        let block = unhex(f["vectors"][0]["block"].as_str().unwrap(), ima_adpcm::BLOCK).unwrap();
+        let out_of_range = authenticated_packet(&codec, 2, 1 << 32, 1, &block);
+        assert!(codec.decode(&out_of_range, 1, Transport::Ble).is_none());
+        let mismatched_format = authenticated_packet(&codec, 1, 2, 1, &block);
+        assert!(codec
+            .decode(&mismatched_format, 1, Transport::Ble)
+            .is_none());
+        let zero_segment = authenticated_packet(&codec, 2, 3, 0, &block);
+        assert!(codec.decode(&zero_segment, 0, Transport::Ble).is_none());
+
+        for (seq, offset, value) in [(9, 2, 89), (10, 3, 1), (11, ima_adpcm::BLOCK - 1, 0x10)] {
+            let mut codec = fixture_codec();
+            let mut malformed = block.clone();
+            malformed[offset] = value;
+            let bad = authenticated_packet(&codec, 2, seq, 1, &malformed);
+            assert!(codec.decode(&bad, 1, Transport::Ble).is_none());
+            // Probe replay mutation directly after an authenticated malformed packet.
+            assert!(codec.replay.accept(seq));
+            assert!(codec.decode(&packet, 1, Transport::Ble).is_some());
+        }
+        assert!(codec.decode(&packet, 1, Transport::Ble).is_some());
+        assert!(codec.decode(&packet, 1, Transport::Ble).is_none());
+    }
+
+    #[test]
+    fn replay_is_shared_by_both_ble_formats_and_segments() {
+        let mut codec = fixture_codec();
+        let f = adpcm_fixture();
+        let packet = unhex(f["packet"].as_str().unwrap(), ADPCM_PACKET).unwrap();
+        assert!(codec.decode(&packet, 1, Transport::Ble).is_some());
+        // Simulate already-consumed sequence in a receiver-only test. Never
+        // generate two ciphertexts with the same nonce and test key.
+        let mut receiver = fixture_codec();
+        assert!(receiver.replay.accept(1));
+        assert!(receiver.decode(&packet, 1, Transport::Ble).is_none());
+        let pcm = authenticated_packet(&codec, 1, 2, 2, &[0; PCM]);
+        assert!(codec.decode(&pcm, 2, Transport::Ble).is_some());
+        // A valid already-consumed ADPCM packet is still stale across formats and segments.
+        assert!(codec.decode(&packet, 1, Transport::Ble).is_none());
+        let block = unhex(f["vectors"][0]["block"].as_str().unwrap(), ima_adpcm::BLOCK).unwrap();
+        let next = authenticated_packet(&codec, 2, 4, 2, &block);
+        assert!(codec.decode(&next, 2, Transport::Ble).is_some());
+    }
+
+    #[test]
+    fn segment_metrics_distinguish_reordering_from_a_remaining_hole() {
+        let at = Instant::now();
+        let mut bridge = Bridge {
+            status: "Ready".into(),
+            ..Bridge::default()
+        };
+        bridge.permission("synthetic", 1, true, at, Some(9));
+        // Opt-in is process-wide, so construct a sample directly for the counters.
+        let mut stats = BleSegmentStats {
+            generation: 9,
+            segment: 1,
+            opened: at,
+            closed: None,
+            first_frame: None,
+            last_frame: None,
+            first_playout: None,
+            range: None,
+            authenticated: [0; 2],
+            decode_drops: 0,
+            reordered: 0,
+            late: 0,
+            underruns: 0,
+            lock_misses: 0,
+        };
+        stats.record(10, AudioFormat::Adpcm, false);
+        stats.record(13, AudioFormat::Adpcm, false);
+        stats.record(11, AudioFormat::Pcm, true);
+        assert_eq!(stats.range, Some((10, 13)));
+        assert_eq!(stats.authenticated, [1, 2]);
+        assert_eq!((stats.reordered, stats.late), (1, 1));
+        bridge.ble_segment = Some(stats);
+        bridge.close();
+        assert!(bridge.ble_segment.is_none());
+        assert!(bridge.ble_completed.unwrap().closed.is_some());
+    }
+
     #[test]
     #[cfg(windows)]
     #[ignore = "Opens actual Windows CABLE playback with silence; requires installed driver and unlocked workstation"]

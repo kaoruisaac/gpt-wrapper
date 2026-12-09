@@ -1,4 +1,5 @@
 //! BTF/1. Bounded, connection-local framing, independent of notification boundaries.
+use super::{audio::AudioFormat, store::Transport};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -23,8 +24,7 @@ pub struct Decoder {
 pub fn encode(kind: u8, id: u32, data: &[u8], payload: usize) -> Option<Vec<Vec<u8>>> {
     if id == 0
         || !matches!(kind, CONTROL | AUDIO)
-        || data.is_empty()
-        || data.len() > limit(kind)
+        || !allowed_size(kind, data.len())
         || payload <= HEADER
     {
         return None;
@@ -48,11 +48,11 @@ pub fn encode(kind: u8, id: u32, data: &[u8], payload: usize) -> Option<Vec<Vec<
             .collect(),
     )
 }
-fn limit(kind: u8) -> usize {
-    if kind == AUDIO {
-        688
-    } else {
-        768
+fn allowed_size(kind: u8, len: usize) -> bool {
+    match kind {
+        AUDIO => AudioFormat::from_size(len, Transport::Ble).is_some(),
+        CONTROL => (1..=768).contains(&len),
+        _ => false,
     }
 }
 impl Decoder {
@@ -84,8 +84,7 @@ impl Decoder {
             || count == 0
             || count > 128
             || index >= count
-            || total == 0
-            || total > limit(kind)
+            || !allowed_size(kind, total)
             || count > total
             || packet.len() - HEADER > total
             || self.retired.contains_key(&key)
@@ -130,7 +129,7 @@ impl Decoder {
         let p = self.pending.remove(&key)?;
         self.retired.insert(key, now);
         let data: Vec<u8> = p.parts.into_values().flatten().collect();
-        if data.len() != total || (kind == AUDIO && total != 688) {
+        if data.len() != total {
             self.drops += 1;
             return None;
         }
@@ -142,19 +141,61 @@ mod tests {
     use super::*;
     #[test]
     fn mtu_and_order_and_duplicates() {
-        for mtu in [20, 182, 244, 509] {
-            let data = vec![7; 688];
-            let fragments = encode(AUDIO, 1, &data, mtu).unwrap();
-            assert!(fragments.iter().all(|p| p.len() <= mtu));
-            let mut d = Decoder::default();
-            let now = Instant::now();
-            let mut result = None;
-            for p in fragments.iter().rev() {
-                result = d.receive(p, now).or(result);
+        use super::super::audio::{ADPCM_PACKET, PCM_PACKET};
+        for (mtu, pcm_count, adpcm_count) in [
+            (23, 86, 27),
+            (185, 5, 2),
+            (226, 4, 2),
+            (227, 4, 1),
+            (247, 3, 1),
+            (512, 3, 1),
+        ] {
+            for (size, expected) in [(ADPCM_PACKET, adpcm_count), (PCM_PACKET, pcm_count)] {
+                let data = vec![7; size];
+                let fragments = encode(AUDIO, 1, &data, mtu - 3).unwrap();
+                assert_eq!(fragments.len(), expected, "MTU {mtu} size {size}");
+                assert!(fragments.iter().all(|p| p.len() <= mtu - 3));
+                let mut d = Decoder::default();
+                let now = Instant::now();
+                let mut result = None;
+                for p in fragments.iter().rev() {
+                    result = d.receive(p, now).or(result);
+                }
+                assert_eq!(result, Some((AUDIO, data)));
+                assert!(d.receive(&fragments[0], now).is_none());
             }
-            assert_eq!(result, Some((AUDIO, data)));
-            assert!(d.receive(&fragments[0], now).is_none());
         }
+    }
+
+    #[test]
+    fn audio_size_truncation_duplicate_and_expiry() {
+        use super::super::audio::ADPCM_PACKET;
+        let now = Instant::now();
+        let mut decoder = Decoder::default();
+        for total in [0, 211, 213, 687, 689, 768] {
+            assert!(encode(AUDIO, 1, &vec![0; total], 244).is_none());
+            let mut invalid = encode(AUDIO, 1000, &[0; ADPCM_PACKET], 244)
+                .unwrap()
+                .remove(0);
+            invalid[10..12].copy_from_slice(&(total as u16).to_be_bytes());
+            assert!(decoder.receive(&invalid, now).is_none());
+        }
+        // An illegal far-future total must not advance the replay window.
+        let mut truncated = encode(AUDIO, 1, &[0; ADPCM_PACKET], 244).unwrap().remove(0);
+        truncated.pop();
+        assert!(decoder.receive(&truncated, now).is_none());
+        let duplicate = encode(AUDIO, 2, &[0; ADPCM_PACKET], 182).unwrap();
+        for i in [0, 0, 1] {
+            assert!(decoder.receive(&duplicate[i], now).is_none());
+        }
+        let expired = encode(AUDIO, 3, &[0; ADPCM_PACKET], 182).unwrap();
+        assert!(decoder.receive(&expired[0], now).is_none());
+        assert!(decoder.receive(&expired[1], now + TTL).is_none());
+        let next = encode(AUDIO, 4, &[0; ADPCM_PACKET], 244).unwrap();
+        assert_eq!(
+            decoder.receive(&next[0], now + TTL),
+            Some((AUDIO, vec![0; ADPCM_PACKET]))
+        );
     }
     #[test]
     fn timeout_conflict_bounds_and_connection_isolation() {

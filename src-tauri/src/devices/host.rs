@@ -1,6 +1,6 @@
 use super::transport::{runtime_step, RuntimePairing, RuntimeStep, Traffic};
 use super::{
-    audio::{Bridge, Codec},
+    audio::{AudioFormat, Bridge, Codec},
     control::{Controls, Frame, Kind},
     runtime::{self, Identity, Input, Live, Runtime},
     store::{PairState, Record, Transport},
@@ -1474,6 +1474,10 @@ fn run(
                         segment,
                         permit,
                         p.last_state,
+                        match &p.endpoint {
+                            Endpoint::Ble { generation, .. } => Some(*generation),
+                            Endpoint::Wifi(_) => None,
+                        },
                     );
                 }
             }
@@ -1493,7 +1497,7 @@ fn run(
                     break;
                 }
             };
-            if n != 688 {
+            if AudioFormat::from_size(n, source.transport()).is_none() {
                 continue;
             }
             let Some(p) = peers
@@ -1524,10 +1528,11 @@ fn run(
                 continue;
             }
             if let Some(codec) = p.codec.as_mut() {
-                h.bridge
-                    .lock()
-                    .map_err(|_| "audio_lock")?
-                    .receive(codec, &buf[..n]);
+                h.bridge.lock().map_err(|_| "audio_lock")?.receive(
+                    codec,
+                    &buf[..n],
+                    source.transport(),
+                );
             }
         }
         thread::sleep(Duration::from_millis(10));
