@@ -611,17 +611,21 @@ define_class!(
         ) {
             let source = security_origin_source(origin);
             let main_frame = unsafe { frame.isMainFrame() };
+            let tab = registered_provider(webview);
             let decision = media_decision(
-                registered_provider(webview),
+                tab,
                 &source,
                 main_frame,
                 capture_type == WKMediaCaptureType::Microphone,
             );
-            eprintln!(
-                "[gpt-wrapper] media capture request origin={source} main_frame={main_frame} type={:?} -> {}",
-                capture_type.0,
-                if decision == WKPermissionDecision::Grant { "grant" } else { "deny" }
-            );
+            if crate::audio_diagnostics::enabled() {
+                crate::audio_diagnostics::log("webkitPermission", serde_json::json!({
+                    "tab": tab.map(|(id, _)| id),
+                    "provider": tab.map(|(_, provider)| provider.id()),
+                    "mainFrame": main_frame, "microphoneOnly": capture_type == WKMediaCaptureType::Microphone,
+                    "decision": if decision == WKPermissionDecision::Grant { "grant" } else { "deny" },
+                }));
+            }
             decision_handler.call((decision,));
         }
     }

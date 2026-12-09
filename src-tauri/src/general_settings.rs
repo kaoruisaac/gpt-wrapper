@@ -32,6 +32,8 @@ impl Default for PreferredMicrophone {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfirmedMicrophone {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
     pub device_id: String,
     pub label: String,
     #[serde(default)]
@@ -83,6 +85,8 @@ struct GeneralSettings {
     // selections came from ChatGPT.
     #[serde(default, deserialize_with = "lenient_provider")]
     microphone_source: Provider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    microphone_source_host: Option<String>,
     #[serde(default, deserialize_with = "lenient_confirmations")]
     microphone_confirmations: BTreeMap<Provider, ConfirmedMicrophone>,
 }
@@ -95,7 +99,16 @@ fn lenient_confirmations<'de, D: serde::Deserializer<'de>>(
 }
 
 impl GeneralSettings {
-    fn microphone_policy(&self, provider: Provider) -> MicrophonePolicy {
+    fn source_matches(&self, provider: Provider, host: &str) -> bool {
+        self.microphone_source == provider
+            && self
+                .microphone_source_host
+                .as_deref()
+                .unwrap_or(provider.hosts()[0])
+                == host
+    }
+
+    fn microphone_policy(&self, provider: Provider, host: &str) -> MicrophonePolicy {
         match &self.preferred_microphone {
             PreferredMicrophone::Default => MicrophonePolicy::Default,
             PreferredMicrophone::Device {
@@ -103,7 +116,7 @@ impl GeneralSettings {
                 label,
                 group_id,
             } => {
-                if self.microphone_source == provider {
+                if self.source_matches(provider, host) {
                     return MicrophonePolicy::Device {
                         device_id: device_id.clone(),
                         label: label.clone(),
@@ -114,8 +127,10 @@ impl GeneralSettings {
                 match self
                     .microphone_confirmations
                     .get(&provider)
-                    .filter(|confirmed| confirmed.label == *label)
-                {
+                    .filter(|confirmed| {
+                        confirmed.label == *label
+                            && confirmed.host.as_deref().unwrap_or(provider.hosts()[0]) == host
+                    }) {
                     Some(confirmed) => MicrophonePolicy::Device {
                         device_id: confirmed.device_id.clone(),
                         label: label.clone(),
@@ -133,11 +148,11 @@ impl GeneralSettings {
         }
     }
 
-    fn microphone_binding(&self, provider: Provider) -> MicrophoneBinding {
-        match self.microphone_policy(provider) {
+    fn microphone_binding(&self, provider: Provider, host: &str) -> MicrophoneBinding {
+        match self.microphone_policy(provider, host) {
             MicrophonePolicy::Default => MicrophoneBinding::Default,
             MicrophonePolicy::Device { resolve: true, .. } => MicrophoneBinding::NeedsConfirmation,
-            MicrophonePolicy::Device { .. } if self.microphone_source == provider => {
+            MicrophonePolicy::Device { .. } if self.source_matches(provider, host) => {
                 MicrophoneBinding::Selected
             }
             MicrophonePolicy::Device { .. } => MicrophoneBinding::Confirmed,
@@ -146,7 +161,9 @@ impl GeneralSettings {
 }
 
 // An unknown provider ID must not discard the other saved preferences.
-fn lenient_provider<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Provider, D::Error> {
+fn lenient_provider<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Provider, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
@@ -167,6 +184,7 @@ impl Default for GeneralSettings {
             preferred_microphone: PreferredMicrophone::default(),
             active_provider: Provider::default(),
             microphone_source: Provider::default(),
+            microphone_source_host: None,
             microphone_confirmations: BTreeMap::new(),
         }
     }
@@ -267,20 +285,47 @@ impl GeneralSettingsState {
             .clone())
     }
 
-    pub fn microphone_policy(&self, provider: Provider) -> Result<MicrophonePolicy, String> {
+    pub fn microphone_policy_at(
+        &self,
+        provider: Provider,
+        host: &str,
+    ) -> Result<MicrophonePolicy, String> {
         Ok(self
             .data
             .lock()
             .map_err(|_| "general settings lock was poisoned".to_string())?
-            .microphone_policy(provider))
+            .microphone_policy(provider, host))
     }
 
-    pub fn microphone_binding(&self, provider: Provider) -> Result<MicrophoneBinding, String> {
+    pub fn microphone_binding_at(
+        &self,
+        provider: Provider,
+        host: &str,
+    ) -> Result<MicrophoneBinding, String> {
         Ok(self
             .data
             .lock()
             .map_err(|_| "general settings lock was poisoned".to_string())?
-            .microphone_binding(provider))
+            .microphone_binding(provider, host))
+    }
+
+    #[cfg(test)]
+    fn microphone_policy(&self, provider: Provider) -> Result<MicrophonePolicy, String> {
+        self.microphone_policy_at(provider, provider.hosts()[0])
+    }
+
+    #[cfg(test)]
+    fn microphone_binding(&self, provider: Provider) -> Result<MicrophoneBinding, String> {
+        self.microphone_binding_at(provider, provider.hosts()[0])
+    }
+
+    #[cfg(test)]
+    fn set_microphone_for(
+        &self,
+        provider: Provider,
+        preference: PreferredMicrophone,
+    ) -> Result<PreferredMicrophone, String> {
+        self.set_microphone_for_origin(provider, provider.hosts()[0], preference)
     }
 
     #[cfg(test)]
@@ -295,11 +340,16 @@ impl GeneralSettingsState {
     /// device name from another provider confirms that origin's ID without
     /// changing the shared choice; any other device replaces the choice and
     /// drops confirmations that belonged to the previous device.
-    pub fn set_microphone_for(
+    pub fn set_microphone_for_origin(
         &self,
         provider: Provider,
+        host: &str,
         preference: PreferredMicrophone,
     ) -> Result<PreferredMicrophone, String> {
+        if !provider.hosts().contains(&host) {
+            return Err("invalid microphone origin".into());
+        }
+        let origin_host = (host != provider.hosts()[0]).then(|| host.to_string());
         if let PreferredMicrophone::Device {
             device_id,
             label,
@@ -325,6 +375,7 @@ impl GeneralSettingsState {
             (_, PreferredMicrophone::Default) => {
                 next.preferred_microphone = PreferredMicrophone::Default;
                 next.microphone_source = provider;
+                next.microphone_source_host = None;
                 next.microphone_confirmations.clear();
             }
             (
@@ -334,10 +385,11 @@ impl GeneralSettingsState {
                     label,
                     group_id,
                 },
-            ) if old == label && current.microphone_source != provider => {
+            ) if old == label && !current.source_matches(provider, host) => {
                 next.microphone_confirmations.insert(
                     provider,
                     ConfirmedMicrophone {
+                        host: origin_host,
                         device_id: device_id.clone(),
                         label: label.clone(),
                         group_id: group_id.clone(),
@@ -349,7 +401,16 @@ impl GeneralSettingsState {
                     matches!(old, PreferredMicrophone::Device { label: l, .. } if l == label);
                 next.preferred_microphone = preference.clone();
                 next.microphone_source = provider;
-                next.microphone_confirmations.remove(&provider);
+                next.microphone_source_host = origin_host;
+                if next
+                    .microphone_confirmations
+                    .get(&provider)
+                    .is_some_and(|confirmed| {
+                        confirmed.host.as_deref().unwrap_or(provider.hosts()[0]) == host
+                    })
+                {
+                    next.microphone_confirmations.remove(&provider);
+                }
                 if !same_device {
                     next.microphone_confirmations.clear();
                 }
@@ -435,7 +496,11 @@ mod tests {
             Provider::Chatgpt
         );
         // Upgrade from a settings file written before providers existed.
-        fs::write(&path, r#"{"pttAutoSubmit":false,"notificationSoundEnabled":false}"#).unwrap();
+        fs::write(
+            &path,
+            r#"{"pttAutoSubmit":false,"notificationSoundEnabled":false}"#,
+        )
+        .unwrap();
         let state = GeneralSettingsState::load(path.clone());
         assert_eq!(state.active_provider().unwrap(), Provider::Chatgpt);
         assert_eq!(state.set_active_provider(Provider::Claude).unwrap(), Provider::Claude);
@@ -445,7 +510,11 @@ mod tests {
         assert!(!loaded.notification_sound_enabled().unwrap());
         assert!(fs::read_to_string(&path).unwrap().contains(r#""activeProvider": "claude""#));
         // Unknown provider IDs must not crash or silently pick Claude.
-        fs::write(&path, r#"{"activeProvider":"gemini","pttAutoSubmit":false}"#).unwrap();
+        fs::write(
+            &path,
+            r#"{"activeProvider":"gemini","pttAutoSubmit":false}"#,
+        )
+        .unwrap();
         let unknown = GeneralSettingsState::load(path);
         assert_eq!(unknown.active_provider().unwrap(), Provider::Chatgpt);
         assert!(!unknown.ptt_auto_submit().unwrap());
@@ -545,6 +614,50 @@ mod tests {
     }
 
     #[test]
+    fn chatgpt_alias_cannot_reuse_the_canonical_origins_device_id() {
+        let provider = Provider::Chatgpt;
+        let mut settings = GeneralSettings {
+            preferred_microphone: PreferredMicrophone::Device {
+                device_id: "canonical".into(),
+                label: "BlackHole 2ch".into(),
+                group_id: String::new(),
+            },
+            ..GeneralSettings::default()
+        };
+        assert!(matches!(
+            settings.microphone_policy(provider, "chat.openai.com"),
+            MicrophonePolicy::Device { resolve: true, .. }
+        ));
+        assert!(
+            matches!(settings.microphone_policy(provider, "chatgpt.com"),
+            MicrophonePolicy::Device { device_id, resolve: false, .. } if device_id == "canonical")
+        );
+        settings.microphone_confirmations.insert(
+            provider,
+            ConfirmedMicrophone {
+                host: Some("chat.openai.com".into()),
+                device_id: "alias".into(),
+                label: "BlackHole 2ch".into(),
+                group_id: String::new(),
+            },
+        );
+        let saved = serde_json::to_string(&settings).unwrap();
+        let reloaded: GeneralSettings = serde_json::from_str(&saved).unwrap();
+        assert!(
+            matches!(reloaded.microphone_policy(provider, "chat.openai.com"),
+            MicrophonePolicy::Device { device_id, resolve: false, .. } if device_id == "alias")
+        );
+        assert_eq!(
+            reloaded.microphone_binding(provider, "chatgpt.com"),
+            MicrophoneBinding::Selected
+        );
+        assert_eq!(
+            reloaded.microphone_binding(provider, "chat.openai.com"),
+            MicrophoneBinding::Confirmed
+        );
+    }
+
+    #[test]
     fn microphone_ids_are_never_reused_across_provider_origins() {
         let directory =
             std::env::temp_dir().join(format!("gpt-wrapper-mic-origin-{}", Uuid::new_v4()));
@@ -629,7 +742,11 @@ mod tests {
             MicrophonePolicy::Default
         );
         // Corrupt binding data never discards the rest of the settings.
-        fs::write(&path, r#"{"pttAutoSubmit":false,"microphoneSource":"x","microphoneConfirmations":[1]}"#).unwrap();
+        fs::write(
+            &path,
+            r#"{"pttAutoSubmit":false,"microphoneSource":"x","microphoneConfirmations":[1]}"#,
+        )
+        .unwrap();
         let tolerant = GeneralSettingsState::load(path);
         assert!(!tolerant.ptt_auto_submit().unwrap());
         assert_eq!(

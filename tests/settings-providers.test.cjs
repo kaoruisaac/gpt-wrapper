@@ -39,3 +39,11 @@ test("Settings pages send the edited provider explicitly", () => {
   assert.match(microphone, /"list_microphone_inputs", \{\s*provider: source, requestAccess,/);
   assert.match(microphone, /"set_preferred_microphone", \{\s*provider: provider\(\), preference: next,/);
 });
+
+test("microphone permission action works for an empty list and stays explicit", () => {
+  const microphone = fs.readFileSync(path.join(__dirname, "../settings/src/MicrophoneSettings.tsx"), "utf8");
+  assert.match(microphone, /const refresh = async \(requestAccess = false\)/);
+  assert.match(microphone, /version !== requestVersion \|\| next.provider !== source/);
+  assert.match(microphone, /origin: inventory\(\)\?\.origin/);
+  assert.match(microphone, /<Show when=\{inventory\(\)\?\.canRequestAccess\}>[\s\S]*?onClick=\{\(\) => void refresh\(true\)\}/);
+});

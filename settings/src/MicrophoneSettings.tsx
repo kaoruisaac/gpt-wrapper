@@ -10,7 +10,9 @@ type MicrophoneDevice = { deviceId: string; groupId: string; label: string };
 type Binding = "default" | "selected" | "confirmed" | "needsConfirmation";
 type MicrophoneInventory = {
   devices: MicrophoneDevice[];
-  status: "ready" | "needsPermission";
+  status: "ready" | "needsPermission" | "empty" | "pseudoOnly" | "denied" | "noSelectable"
+    | "noDevices" | "unsupported" | "unreadable" | "unavailable" | "busy";
+  canRequestAccess: boolean;
   detail: string;
   provider: ProviderId;
   origin: string;
@@ -60,11 +62,12 @@ export default function MicrophoneSettings() {
     const source = provider();
     setLoading(true);
     setError("");
+    setMessage("");
     try {
       const next = await invoke<MicrophoneInventory>("list_microphone_inputs", {
         provider: source, requestAccess,
       });
-      if (version !== requestVersion) return;
+      if (version !== requestVersion || next.provider !== source) return;
       setInventory(next);
       setMessage(next.detail);
     } catch (cause) {
@@ -87,13 +90,12 @@ export default function MicrophoneSettings() {
     setError("");
     try {
       setPreference(await invoke<MicrophonePreference>("set_preferred_microphone", {
-        provider: provider(), preference: next,
+        provider: provider(), preference: next, origin: inventory()?.origin,
       }));
       setMessage(done);
       await refresh();
     } catch (cause) {
       setError(String(cause));
-      await readPreference();
     } finally {
       setSaving(false);
       setOpen(false);
@@ -101,7 +103,7 @@ export default function MicrophoneSettings() {
   };
 
   const chooseDevice = (device: MicrophoneDevice) => {
-    if (saving() || !device.label || deviceState() !== "ready") return;
+    if (saving() || loading() || !device.label.trim() || deviceState() !== "ready") return;
     void save(
       { mode: "device", deviceId: device.deviceId, label: device.label, groupId: device.groupId },
       `已儲存。${name()} 的聽寫將使用所選裝置；其他平台需以同名裝置確認。實際收音仍需實機驗收。`,
@@ -132,6 +134,7 @@ export default function MicrophoneSettings() {
     };
     document.addEventListener("keydown", esc);
     onCleanup(() => {
+      requestVersion++;
       document.removeEventListener("mousedown", clickAway);
       document.removeEventListener("keydown", esc);
     });
@@ -184,7 +187,7 @@ export default function MicrophoneSettings() {
               <div class="microphone-menu-divider" />
               <For each={devices()}>{device =>
                 <button role="option" type="button"
-                  disabled={saving() || !device.label || deviceState() !== "ready"}
+                  disabled={saving() || loading() || !device.label.trim() || deviceState() !== "ready"}
                   aria-selected={selectedHere(device)}
                   onClick={() => chooseDevice(device)}
                   title={!device.label ? `請先允許 ${name()} 的麥克風權限` : `選擇此裝置用於 ${name()} 聽寫`}>
@@ -212,14 +215,11 @@ export default function MicrophoneSettings() {
         devices().length > 0 && !devices().some(device => selectedHere(device))}>
         <p class="microphone-error">{name()} 清單未列出所選麥克風。可先確認連線及 {name()} 權限，再重新整理；設定不會自動更動。</p>
       </Show>
-      <Show when={deviceState() === "needsPermission"}>
-        <p class="microphone-note">
-          裝置名稱受到 {name()} 網站權限限制。
-          <button type="button" class="microphone-refresh" disabled={loading()}
-            onClick={() => void refresh(true)}>允許 {name()} 麥克風</button>
-        </p>
+      <Show when={message()}><p class="microphone-note" role="status">{message()}</p></Show>
+      <Show when={inventory()?.canRequestAccess}>
+        <button type="button" class="microphone-refresh" disabled={loading() || saving()}
+          onClick={() => void refresh(true)}>{deviceState() === "denied" ? "重試" : "允許"} {name()} 麥克風</button>
       </Show>
-      <Show when={message()}><p class="microphone-note">{message()}</p></Show>
       <Show when={error()}><p class="microphone-error" role="alert">{error()}</p></Show>
     </section>
   );

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio_bridge;
+mod audio_diagnostics;
 mod esp32_indicator;
 mod settings_navigation;
 mod background_project_switcher;
@@ -1617,6 +1618,10 @@ fn handle_tab_page_load(
         devices::runtime::tab_invalidated(webview.app_handle(), tab_id);
         webview
             .app_handle()
+            .state::<microphone_inventory::InventoryBridge>()
+            .forget_tab(tab_id);
+        webview
+            .app_handle()
             .state::<microphone_inventory::MicrophoneRouting>()
             .forget_tab(tab_id);
         let was_loaded = webview
@@ -1822,6 +1827,22 @@ fn pin_provider(script: &str, provider: Provider) -> String {
     )
 }
 
+// The document-start closures receive this capability directly from Rust.
+// Provider code can use its native media API, but it cannot install an ESP32
+// lease or call Settings' unclassified permission probe on macOS.
+fn microphone_script_token() -> Option<&'static str> {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    cfg!(target_os = "macos").then(|| TOKEN.get_or_init(|| uuid::Uuid::new_v4().to_string()).as_str())
+}
+
+fn pin_microphone_script(script: &str, provider: Provider) -> String {
+    pin_provider(script, provider).replacen(
+        "/*GPT_WRAPPER_MIC_TOKEN*/null",
+        &serde_json::to_string(&microphone_script_token()).expect("audio token is serializable"),
+        1,
+    )
+}
+
 // Each provider gets only its own DOM adapter. Microphone inventory/routing
 // are shared implementations pinned to the provider's own origin.
 fn provider_initialization_scripts(provider: Provider) -> Vec<String> {
@@ -1831,8 +1852,12 @@ fn provider_initialization_scripts(provider: Provider) -> Vec<String> {
     };
     let mut scripts = vec![
         adapter.to_string(),
-        pin_provider(MICROPHONE_INVENTORY_SCRIPT, provider),
-        pin_provider(MICROPHONE_ROUTE_SCRIPT, provider),
+        pin_microphone_script(MICROPHONE_INVENTORY_SCRIPT, provider),
+        pin_microphone_script(MICROPHONE_ROUTE_SCRIPT, provider).replacen(
+            "/*GPT_WRAPPER_MACOS*/false",
+            if cfg!(target_os = "macos") { "true" } else { "false" },
+            1,
+        ),
     ];
     if provider == Provider::Chatgpt && microphone_poc_enabled() {
         scripts.push(MICROPHONE_POC_SCRIPT.to_string());
@@ -2494,6 +2519,9 @@ fn close_tab_internal(app_handle: &AppHandle, tab_id: usize) -> Result<TabSnapsh
     webview
         .close()
         .map_err(|error| format!("failed to close tab {tab_id}: {error}"))?;
+    app_handle
+        .state::<microphone_inventory::InventoryBridge>()
+        .forget_tab(tab_id);
 
     let show_replacement = {
         let mut tabs = state.lock()?;

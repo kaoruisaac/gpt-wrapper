@@ -2,12 +2,16 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const hostToken = "test-host-capability";
 const source = fs.readFileSync(path.join(__dirname, "../src/microphone_route.js"), "utf8");
 
-function harness(hostname = "chatgpt.com") {
+function harness(hostname = "chatgpt.com", { mac = false, provider, iframe = false } = {}) {
   const messages = [], listeners = {}, calls = [], tracks = [];
   let inputs = [];
   let enumerations = 0, trackId = null, reject = null, delayed = null, now = 10000;
+  let supported = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  let captureSettings = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+  let alreadyEnded = false, videoTracks = [], noAudio = false;
   const document = {
     body: null,
     addEventListener(type, fn) { listeners[type] = fn; },
@@ -15,11 +19,12 @@ function harness(hostname = "chatgpt.com") {
   const track = id => {
     const handlers = {};
     return {
-      id, stopped: false, readyState: "live",
-      getSettings: () => ({ deviceId: id }),
+      id, stopped: false, readyState: alreadyEnded ? "ended" : "live", muted: false,
+      getSettings: () => ({ deviceId: id, ...captureSettings }),
       addEventListener: (type, fn) => { handlers[type] = fn; },
       stop() { this.stopped = true; this.readyState = "ended"; handlers.ended?.(); },
       end() { this.readyState = "ended"; handlers.ended?.(); },
+      mute() { this.muted = true; handlers.mute?.(); },
     };
   };
   const mediaDevices = {
@@ -27,8 +32,13 @@ function harness(hostname = "chatgpt.com") {
       calls.push(constraints);
       if (reject) return Promise.reject(Object.assign(new Error(reject), { name: reject }));
       const id = trackId || constraints.audio?.deviceId?.exact || "A";
-      const t = track(id); tracks.push(t);
-      const stream = { getAudioTracks: () => [t], getTracks: () => [t] };
+      const t = track(id); if (!noAudio) tracks.push(t);
+      const video = constraints.video ? [track("camera")] : [];
+      videoTracks.push(...video);
+      const stream = {
+        getAudioTracks: () => noAudio ? [] : [t],
+        getTracks: () => [...(noAudio ? [] : [t]), ...video],
+      };
       if (delayed) return new Promise((resolve, rejectPromise) => {
         const finish = () => resolve(stream);
         finish.reject = name => rejectPromise(Object.assign(new Error(name), { name }));
@@ -36,6 +46,7 @@ function harness(hostname = "chatgpt.com") {
       });
       return Promise.resolve(stream);
     },
+    getSupportedConstraints: () => supported,
     enumerateDevices: async () => { enumerations++; return inputs; },
     addEventListener(type, fn) { listeners[type] = fn; },
   };
@@ -44,8 +55,12 @@ function harness(hostname = "chatgpt.com") {
     chrome: { webview: { postMessage: raw => messages.push(JSON.parse(raw)) } },
     addEventListener() {},
   };
-  window.top = window;
-  vm.runInNewContext(source, {
+  window.top = iframe ? {} : window;
+  const injected = source
+    .replace("/*GPT_WRAPPER_MACOS*/false", String(mac))
+    .replace("/*GPT_WRAPPER_MIC_TOKEN*/null", JSON.stringify(mac ? hostToken : null))
+    .replace("/*GPT_WRAPPER_PROVIDER*/null", JSON.stringify(provider ?? null));
+  vm.runInNewContext(injected, {
     window, document, navigator: { mediaDevices },
     location: { protocol: "https:", hostname },
     console, DOMException, Promise, Date: { now: () => now },
@@ -60,7 +75,11 @@ function harness(hostname = "chatgpt.com") {
     return prevented;
   };
   return {
-    window, mediaDevices, messages, calls, tracks, click,
+    window, mediaDevices, messages, calls, tracks, click, videoTracks,
+    setSupported(value) { supported = value; },
+    setSettings(value) { captureSettings = value; },
+    setEnded() { alreadyEnded = true; },
+    setNoAudio() { noAudio = true; },
     setInputs(next) { inputs = next; },
     original,
     enumerations: () => enumerations,
@@ -79,6 +98,8 @@ const audio = () => ({ audio: { noiseSuppression: true, echoCancellation: false,
 (async () => {
   const untrusted = harness("example.com");
   assert.equal(untrusted.window.__GPT_WRAPPER_MIC_ROUTE__, undefined);
+  assert.equal(harness("chatgpt.com", { mac: true, iframe: true }).window.__GPT_WRAPPER_MIC_ROUTE__, undefined);
+  assert.equal(harness("claude.ai", { mac: true, provider: "chatgpt" }).window.__GPT_WRAPPER_MIC_ROUTE__, undefined);
 
   const h = harness();
   assert.equal(h.click("聽寫"), true, "Dictation waits for its initial policy");
@@ -321,7 +342,11 @@ const audio = () => ({ audio: { noiseSuppression: true, echoCancellation: false,
   assert.equal(leaseTab.calls.length, 1, "install only enumerates; no capture before PTT Start");
   assert.equal(leaseTab.messages.at(-1).event, "applied");
   leaseTab.click("聽寫");
-  await leaseTab.mediaDevices.getUserMedia({ audio: true });
+  const windows = { audio: { echoCancellation: true, noiseSuppression: { exact: true }, autoGainControl: true } };
+  await leaseTab.mediaDevices.getUserMedia(windows);
+  assert.equal(leaseTab.calls.at(-1).audio.echoCancellation, true);
+  assert.equal(leaseTab.calls.at(-1).audio.noiseSuppression, windows.audio.noiseSuppression);
+  assert.equal(leaseTab.calls.at(-1).audio.autoGainControl, true);
   const deviceTrack = leaseTab.tracks.at(-1);
   assert.equal(leaseTab.calls.at(-1).audio.deviceId.exact, "origin-cable");
   assert(leaseTab.messages.some(m => m.kind === "gpt-wrapper-device-route" && m.event === "captureVerified" && m.lease === leaseId));
@@ -332,19 +357,19 @@ const audio = () => ({ audio: { noiseSuppression: true, echoCancellation: false,
   await leaseTab.mediaDevices.getUserMedia({ audio: true });
   assert.equal(leaseTab.calls.at(-1).audio.deviceId.exact, "B", "preference restored without a global policy change");
 
-  const claudeMacLease = harness("claude.ai");
+  const claudeMacLease = harness("claude.ai", { mac: true, provider: "claude" });
   claudeMacLease.window.__GPT_WRAPPER_MIC_ROUTE__.configure(B, 1);
   const macCable = { kind: "audioinput", deviceId: "mac-cable", label: "BlackHole 2ch" };
   claudeMacLease.setInputs([macCable, { ...macCable, deviceId: "default" },
     { ...macCable, deviceId: "other", label: "BlackHole 2ch Monitor" }]);
-  await claudeMacLease.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, "BlackHole 2ch");
+  await claudeMacLease.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, "BlackHole 2ch", hostToken);
   assert.equal(claudeMacLease.messages.at(-1).event, "applied");
   claudeMacLease.click("口述輸入");
   await claudeMacLease.mediaDevices.getUserMedia({ audio: true });
   assert.equal(claudeMacLease.calls.at(-1).audio.deviceId.exact, "mac-cable");
-  claudeMacLease.window.__GPT_WRAPPER_MIC_ROUTE__.revokeDictationLease(leaseId);
+  claudeMacLease.window.__GPT_WRAPPER_MIC_ROUTE__.revokeDictationLease(leaseId, hostToken);
   claudeMacLease.setInputs([macCable, { ...macCable, deviceId: "duplicate" }]);
-  await claudeMacLease.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, "BlackHole 2ch");
+  await claudeMacLease.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, "BlackHole 2ch", hostToken);
   assert.equal(claudeMacLease.messages.at(-1).event, "failed");
 
   const lateLease = harness();
@@ -368,24 +393,56 @@ const audio = () => ({ audio: { noiseSuppression: true, echoCancellation: false,
 
   // macOS: the host passes the exact label of the UID-verified BlackHole
   // endpoint. Only that one input may be leased; CABLE/hardware never match.
-  const macLease = harness();
+  const macLease = harness("chatgpt.com", { mac: true, provider: "chatgpt" });
   macLease.window.__GPT_WRAPPER_MIC_ROUTE__.configure(B, 1);
   macLease.setInputs([
     { kind: "audioinput", deviceId: "builtin", label: "MacBook Pro Microphone" },
     { kind: "audioinput", deviceId: "cable", label: "CABLE Output (VB-Audio Virtual Cable)" },
     { kind: "audioinput", deviceId: "origin-blackhole", label: "BlackHole 2ch" },
   ]);
-  await macLease.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, "BlackHole 2ch");
+  await macLease.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, "BlackHole 2ch", hostToken);
   assert.equal(macLease.messages.at(-1).event, "applied");
   macLease.click("聽寫");
-  await macLease.mediaDevices.getUserMedia({ audio: true });
-  assert.equal(macLease.calls.at(-1).audio.deviceId.exact, "origin-blackhole");
-  assert(macLease.messages.some(m => m.kind === "gpt-wrapper-device-route" && m.event === "captureVerified"));
+  const video = Object.freeze({ width: 320 });
+  const original = Object.freeze({ audio: Object.freeze({
+    deviceId: "default", echoCancellation: true, noiseSuppression: { exact: true },
+    autoGainControl: true, sampleSize: 16,
+    advanced: Object.freeze([Object.freeze({ deviceId: "default", echoCancellation: true, channelCount: 1 })]),
+  }), video });
+  const pendingMac = macLease.delayCaptures();
+  const macPromise = macLease.mediaDevices.getUserMedia(original);
+  const requested = macLease.calls.at(-1);
+  assert.equal(requested.audio.deviceId.exact, "origin-blackhole");
+  assert.equal(requested.audio.echoCancellation.exact, false);
+  assert.equal(requested.audio.noiseSuppression, false);
+  assert.equal(requested.audio.autoGainControl, false);
+  assert.equal(requested.audio.sampleSize, 16);
+  assert.equal(requested.audio.advanced[0].channelCount, 1);
+  assert.equal(requested.audio.advanced[0].deviceId, undefined);
+  assert.equal(requested.audio.advanced[0].echoCancellation, undefined);
+  assert.equal(original.audio.advanced[0].echoCancellation, true);
+  assert.equal(requested.video, video);
+  assert.equal(original.audio.echoCancellation, true);
+  assert.equal(original.audio.noiseSuppression.exact, true);
+  const deviceEvents = h => h.messages.filter(m => m.kind === "gpt-wrapper-device-route");
+  assert.deepEqual(deviceEvents(macLease).map(m => m.event), ["applied", "attempt", "captureRequested"]);
+  pendingMac[0]();
+  await macPromise;
+  const verified = deviceEvents(macLease).at(-1);
+  assert.equal(verified.event, "captureVerified");
+  assert.equal(verified.evidence.exactIdMatch, true);
+  assert.equal(verified.evidence.settings.echoCancellation, false);
+  assert(!JSON.stringify(deviceEvents(macLease)).includes("origin-blackhole"));
+  macLease.tracks.at(-1).mute();
+  assert.equal(deviceEvents(macLease).at(-1).event, "muted");
+  macLease.tracks.at(-1).end();
+  assert.equal(deviceEvents(macLease).at(-1).evidence.reason, "ended");
+  assert.equal(deviceEvents(macLease).filter(m => m.event === "failed").length, 1);
   // WebKit silently returning the hardware mic is rejected, not accepted.
-  const macMismatch = harness();
+  const macMismatch = harness("chatgpt.com", { mac: true });
   macMismatch.window.__GPT_WRAPPER_MIC_ROUTE__.configure(B, 1);
   macMismatch.setInputs([{ kind: "audioinput", deviceId: "origin-blackhole", label: "BlackHole 2ch" }]);
-  await macMismatch.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, "BlackHole 2ch");
+  await macMismatch.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, "BlackHole 2ch", hostToken);
   macMismatch.click("聽寫");
   macMismatch.forceTrack("builtin");
   await assert.rejects(macMismatch.mediaDevices.getUserMedia({ audio: true }), { name: "NotReadableError" });
@@ -397,10 +454,10 @@ const audio = () => ({ audio: { noiseSuppression: true, echoCancellation: false,
     [{ kind: "audioinput", deviceId: "b1", label: "BlackHole 2ch" }, { kind: "audioinput", deviceId: "b2", label: "BlackHole 2ch" }],
     [{ kind: "audioinput", deviceId: "cable", label: "CABLE Output (VB-Audio Virtual Cable)" }],
   ]) {
-    const tab = harness();
+    const tab = harness("chatgpt.com", { mac: true });
     tab.window.__GPT_WRAPPER_MIC_ROUTE__.configure(B, 1);
     tab.setInputs(inputs);
-    await tab.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, "BlackHole 2ch");
+    await tab.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, "BlackHole 2ch", hostToken);
     assert.equal(tab.calls.length, 0, "no capture is opened to discover labels");
     assert.equal(tab.messages.filter(m => m.kind === "gpt-wrapper-device-route").at(-1).event, "failed");
   }
@@ -412,6 +469,98 @@ const audio = () => ({ audio: { noiseSuppression: true, echoCancellation: false,
   badLabel.click("聽寫");
   await badLabel.mediaDevices.getUserMedia({ audio: true });
   assert.equal(badLabel.calls.at(-1).audio.deviceId.exact, "B");
+
+  async function macHarness() {
+    const h = harness("chatgpt.com", { mac: true, provider: "chatgpt" });
+    h.setInputs([{ ...macCable, deviceId: "chatgpt-origin-id" }]);
+    await h.window.__GPT_WRAPPER_MIC_ROUTE__.configure({ mode: "default" }, 1);
+    await h.window.__GPT_WRAPPER_MIC_ROUTE__.installDictationLease(leaseId, macCable.label, hostToken);
+    return h;
+  }
+
+  for (const [configure, reason, errorName, opens] of [
+    [h => h.setSupported({}), "processingUnsupported", "OverconstrainedError", false],
+    [h => h.setSettings({}), "processingUnverified", "NotReadableError", true],
+    [h => h.setSettings({ echoCancellation: true }), "processingEnabled", "NotReadableError", true],
+    [h => h.setSettings({ echoCancellation: "all" }), "processingEnabled", "NotReadableError", true],
+    [h => h.setSettings({ echoCancellation: false, noiseSuppression: true }), "processingEnabled", "NotReadableError", true],
+    [h => h.setSettings({ echoCancellation: false, autoGainControl: true }), "processingEnabled", "NotReadableError", true],
+    [h => h.setEnded(), "ended", "NotReadableError", true],
+    [h => h.setNoAudio(), "mismatch", "NotReadableError", true],
+    [h => h.rejectWith("OverconstrainedError"), "constraints", "OverconstrainedError", true],
+    [h => h.rejectWith("NotAllowedError"), "permission", "NotAllowedError", true],
+  ]) {
+    const h = await macHarness();
+    configure(h);
+    h.click("聽寫");
+    await assert.rejects(h.mediaDevices.getUserMedia({ audio: true, video: true }), { name: errorName });
+    assert.equal(h.calls.length, Number(opens), reason);
+    assert(h.tracks.every(t => t.stopped));
+    assert(h.videoTracks.every(t => t.stopped), "reject stops every returned track including video");
+    assert.equal(deviceEvents(h).filter(m => m.event === "failed").length, 1);
+    assert.equal(deviceEvents(h).at(-1).evidence.reason, reason);
+    assert(!deviceEvents(h).some(m => m.event === "captureVerified"), reason);
+    await assert.rejects(h.mediaDevices.getUserMedia({ audio: true }), { name: "NotReadableError" });
+    assert.equal(h.calls.length, Number(opens), "never retries using processed or default audio");
+  }
+
+  const optional = await macHarness();
+  optional.setSupported({ echoCancellation: true });
+  optional.setSettings({ echoCancellation: false });
+  optional.click("聽寫");
+  await optional.mediaDevices.getUserMedia({ audio: true });
+  assert.equal(deviceEvents(optional).at(-1).evidence.settings.autoGainControl, null);
+  assert.equal(deviceEvents(optional).at(-1).evidence.settings.noiseSuppression, null);
+
+  const recovering = await macHarness();
+  const routing = recovering.window.__GPT_WRAPPER_MIC_ROUTE__;
+  recovering.rejectWith("NotAllowedError");
+  recovering.click("聽寫");
+  await assert.rejects(recovering.mediaDevices.getUserMedia({ audio: true }));
+  routing.revokeDictationLease(leaseId, hostToken);
+  recovering.rejectWith(null);
+  await routing.installDictationLease("22222222-2222-4222-8222-222222222222", macCable.label, hostToken);
+  recovering.click("聽寫");
+  await recovering.mediaDevices.getUserMedia({ audio: true });
+  assert.equal(deviceEvents(recovering).at(-1).event, "captureVerified");
+
+  for (const terminate of [
+    h => h.click("Stop"),
+    h => h.window.__GPT_WRAPPER_MIC_ROUTE__.revokeDictationLease(leaseId, hostToken),
+    h => h.window.__GPT_WRAPPER_MIC_ROUTE__.configure({ mode: "default" }, 2),
+  ]) {
+    const delayed = await macHarness();
+    delayed.click("聽寫");
+    const captures = delayed.delayCaptures();
+    const inFlight = delayed.mediaDevices.getUserMedia({ audio: true, video: true });
+    terminate(delayed);
+    captures[0]();
+    await assert.rejects(inFlight, { name: "NotReadableError" });
+    assert(delayed.tracks[0].stopped && delayed.videoTracks[0].stopped);
+    assert(!deviceEvents(delayed).some(m => m.event === "captureVerified"));
+  }
+
+  const forged = harness("chatgpt.com", { mac: true, provider: "chatgpt" });
+  forged.setInputs([macCable]);
+  const forgedRoute = forged.window.__GPT_WRAPPER_MIC_ROUTE__;
+  forgedRoute.configure({ mode: "default" }, 1);
+  await forgedRoute.installDictationLease(leaseId, macCable.label);
+  assert.equal(forged.enumerations(), 0, "a page cannot install a macOS lease without the host token");
+  assert.equal(Object.isFrozen(forgedRoute), true);
+  assert.equal(forgedRoute.hasDictationLease(), false);
+  await forgedRoute.installDictationLease(leaseId, macCable.label, hostToken);
+  forgedRoute.revokeDictationLease(leaseId);
+  assert.equal(forgedRoute.hasDictationLease(), true);
+  forgedRoute.revokeDictationLease(leaseId, hostToken);
+
+  const scope = await macHarness();
+  for (const label of [null, "Start Voice", "聽寫"]) {
+    if (label) scope.click(label);
+    const appRequest = { audio: { echoCancellation: true }, video: false };
+    await scope.mediaDevices.getUserMedia(appRequest);
+    assert.equal(scope.calls.at(-1), appRequest, "unclassified, Voice, and ordinary Dictation keep native capture");
+  }
+  assert(!deviceEvents(scope).some(m => m.event === "captureVerified"));
 
   console.log("Microphone routing tests passed: multiple tabs, native Default, dual-stream Voice, retries, mismatch, bounded tickets, preference changes and stale requests.");
 })().catch(error => { console.error(error); process.exitCode = 1; });

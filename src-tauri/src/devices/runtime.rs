@@ -1,5 +1,11 @@
 use super::{audio::Bridge, control::Kind};
-use std::sync::{Arc, Mutex};
+use crate::{audio_diagnostics as diagnostics, provider::Provider};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 use tauri::{AppHandle, Manager};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +49,107 @@ pub struct Lease {
     pub capture: bool,
     pub attempt: String,
     pub started: bool,
+    origin: url::Origin,
+    provider: Provider,
+    created: Instant,
+    diagnostic_count: u8,
+}
+
+impl Lease {
+    fn log(&mut self, event: &str, details: impl Serialize) {
+        if !diagnostics::enabled() || self.diagnostic_count >= 24 {
+            return;
+        }
+        self.diagnostic_count += 1;
+        diagnostics::log(
+            event,
+            json!({
+                "provider": self.provider.id(), "tab": self.tab, "generation": self.generation,
+                "attempt": self.attempt, "elapsedMs": self.created.elapsed().as_millis(),
+                "details": details,
+            }),
+        );
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Processing {
+    echo_cancellation: Option<bool>,
+    noise_suppression: Option<bool>,
+    auto_gain_control: Option<bool>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum CaptureFailure {
+    Permission,
+    Unavailable,
+    Mismatch,
+    Capture,
+    Constraints,
+    ProcessingUnsupported,
+    ProcessingUnverified,
+    ProcessingEnabled,
+    Ended,
+    Busy,
+    InventoryAmbiguous,
+    InventoryMissing,
+    InventoryUnavailable,
+}
+
+impl CaptureFailure {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Permission => "capture_permission_denied",
+            Self::Unavailable => "capture_device_unavailable",
+            Self::Mismatch => "capture_device_mismatch",
+            Self::Capture => "capture_failed",
+            Self::Constraints => "capture_constraints_rejected",
+            Self::ProcessingUnsupported => "capture_processing_unsupported",
+            Self::ProcessingUnverified => "capture_processing_unverified",
+            Self::ProcessingEnabled => "capture_processing_enabled",
+            Self::Ended => "capture_track_ended",
+            Self::Busy => "inventory_permission_pending",
+            Self::InventoryAmbiguous => "capture_inventory_ambiguous",
+            Self::InventoryMissing => "capture_inventory_missing",
+            Self::InventoryUnavailable => "capture_inventory_unavailable",
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CaptureEvidence {
+    supported: Option<Processing>,
+    requested: Option<Processing>,
+    settings: Option<Processing>,
+    exact_id_match: Option<bool>,
+    live: Option<bool>,
+    muted: Option<bool>,
+    reason: Option<CaptureFailure>,
+}
+
+impl CaptureEvidence {
+    fn verified(&self) -> bool {
+        self.reason.is_none()
+            && self.exact_id_match == Some(true)
+            && self.live == Some(true)
+            && self
+                .supported
+                .as_ref()
+                .is_some_and(|p| p.echo_cancellation == Some(true))
+            && self.requested.as_ref().is_some_and(|p| {
+                p.echo_cancellation == Some(false)
+                    && p.noise_suppression == Some(false)
+                    && p.auto_gain_control == Some(false)
+            })
+            && self.settings.as_ref().is_some_and(|p| {
+                p.echo_cancellation == Some(false)
+                    && p.noise_suppression != Some(true)
+                    && p.auto_gain_control != Some(true)
+            })
+    }
 }
 #[derive(Default)]
 pub struct Runtime {
@@ -218,6 +325,16 @@ pub(super) fn dispatch_guarded(
 // Returns false while Applied is pending. This function never changes the
 // persistent preference or another tab's/Voice's microphone policy.
 pub fn prepare_route(app: &AppHandle, tab: usize, generation: usize) -> bool {
+    let Some(w) = crate::get_tab_webview(app, tab) else {
+        return false;
+    };
+    let Some(provider) = crate::tab_provider(app, tab) else {
+        return false;
+    };
+    let Ok(url) = w.url() else { return false };
+    if !provider.trusts_url(&url) {
+        return false;
+    }
     let state = app.state::<super::Devices>();
     let Ok(mut h) = state.host.lock() else {
         return false;
@@ -234,6 +351,15 @@ pub fn prepare_route(app: &AppHandle, tab: usize, generation: usize) -> bool {
             && l.generation == generation
             && l.applied
             && h.bridge.lock().is_ok_and(|b| b.ready());
+    }
+    if cfg!(target_os = "macos")
+        && app
+            .state::<crate::microphone_inventory::InventoryBridge>()
+            .access_pending()
+    {
+        drop(h);
+        crate::microphone_inventory::show_ptt_error(app, Some(tab), "inventory_permission_pending");
+        return false;
     }
     let identity = live.identity.clone();
     let label = {
@@ -255,13 +381,19 @@ pub fn prepare_route(app: &AppHandle, tab: usize, generation: usize) -> bool {
         capture: false,
         attempt: String::new(),
         started: false,
+        origin: url.origin(),
+        provider,
+        created: Instant::now(),
+        diagnostic_count: 0,
     });
     drop(h);
-    if let Some(w) = crate::get_tab_webview(app, tab) {
+    {
         let encoded = serde_json::to_string(&route).unwrap();
         let label = serde_json::to_string(&label).unwrap();
+        let origin = serde_json::to_string(&url.origin().ascii_serialization()).unwrap();
+        let token = serde_json::to_string(&crate::microphone_script_token()).unwrap();
         if w.eval(&format!(
-            "window.__GPT_WRAPPER_MIC_ROUTE__?.installDictationLease({encoded}, {label});"
+            "if (location.origin === {origin}) window.__GPT_WRAPPER_MIC_ROUTE__?.installDictationLease({encoded}, {label}, {token});"
         ))
         .is_ok()
         {
@@ -269,15 +401,13 @@ pub fn prepare_route(app: &AppHandle, tab: usize, generation: usize) -> bool {
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 let state = app.state::<super::Devices>();
-                let failed = state.host.lock().is_ok_and(|h| {
-                    h.runtime
-                        .lease
-                        .as_ref()
-                        .is_some_and(|l| l.route == route && (!l.capture || !l.started))
-                });
-                if failed {
-                    fault(&app, "route_or_start_timeout");
-                }
+                if let Ok(mut h) = state.host.lock() {
+                    if h.runtime.lease.as_ref().is_some_and(|l| {
+                        l.route == route && (!l.capture || !l.started)
+                    }) {
+                        fault_locked(&mut h, "route_or_start_timeout");
+                    }
+                };
             });
             return false;
         }
@@ -304,11 +434,12 @@ pub fn started(app: &AppHandle, tab: usize, generation: usize) {
         if let Some(l) = &mut h.runtime.lease {
             if l.tab == tab && l.generation == generation {
                 l.started = true;
+                l.log("started", ());
             }
         }
     }
 }
-pub fn route_message(app: &AppHandle, tab: usize, value: &serde_json::Value) -> bool {
+pub fn route_message(app: &AppHandle, tab: usize, source: &str, value: &Value) -> bool {
     if value["kind"] != "gpt-wrapper-device-route" {
         return false;
     }
@@ -316,49 +447,135 @@ pub fn route_message(app: &AppHandle, tab: usize, value: &serde_json::Value) -> 
     let Ok(mut h) = state.host.lock() else {
         return true;
     };
+    if h.runtime.cancelled {
+        return true;
+    }
     let Some(lease) = &mut h.runtime.lease else {
         return true;
     };
-    if lease.tab != tab || value["lease"].as_str() != Some(&lease.route) {
+    if lease.tab != tab
+        || value["lease"].as_str() != Some(&lease.route)
+        || !url::Url::parse(source).is_ok_and(|url| url.origin() == lease.origin)
+    {
         return true;
     }
     let tracker = &app.state::<crate::PttState>().0;
-    if !tracker.is_current(tab, lease.generation) {
+    let event = value["event"].as_str();
+    // A delayed fault can still suppress device Send while Finish is in flight.
+    // Only a held generation can gain verification or open the audio gate.
+    if !tracker.is_current(tab, lease.generation)
+        && !(cfg!(target_os = "macos")
+            && matches!(event, Some("failed" | "revoked"))
+            && tracker
+                .device_finish_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == lease.generation
+            && tracker
+                .finish_in_flight
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == lease.generation
+            && tracker
+                .finish_tab_id
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == tab)
+    {
         return true;
     }
-    match value["event"].as_str() {
-        Some("applied") => {
+    let attempt = value["attempt"].as_str().unwrap_or_default();
+    let current_attempt = !attempt.is_empty() && attempt == lease.attempt;
+    let evidence = || CaptureEvidence::deserialize(&value["evidence"]).ok();
+    match event {
+        Some("applied") if !lease.applied => {
             lease.applied = true;
+            lease.log("applied", ());
             let generation = lease.generation;
             drop(h);
             if let Some(w) = crate::get_tab_webview(app, tab) {
                 crate::schedule_ptt_start(w, tracker.clone(), tab, generation, true);
             }
         }
-        Some("attempt") => {
-            if let Some(attempt) = value["attempt"]
-                .as_str()
-                .filter(|s| !s.is_empty() && s.len() < 100)
+        Some("attempt") if lease.applied && newer_attempt(attempt, &lease.attempt) => {
+            lease.attempt = attempt.into();
+            if cfg!(target_os = "macos") {
+                lease.capture = false;
+            }
+            lease.log("attempt", ());
+            if cfg!(target_os = "macos") {
+                if let Ok(mut bridge) = h.bridge.lock() {
+                    bridge.close();
+                }
+            }
+        }
+        Some("captureVerified") if lease.applied && current_attempt => {
+            let evidence = evidence();
+            if !cfg!(target_os = "macos")
+                || evidence.as_ref().is_some_and(CaptureEvidence::verified)
             {
-                lease.attempt = attempt.into();
-            }
-        }
-        Some("captureVerified") => {
-            if !lease.attempt.is_empty() && value["attempt"].as_str() == Some(&lease.attempt) {
                 lease.capture = true;
+                lease.log("verified", evidence.as_ref());
+            } else {
+                fault_locked(&mut h, "capture_processing_unverified");
             }
         }
-        Some("failed") | Some("revoked") => {
-            drop(h);
-            fault(app, "capture_failed");
+        Some("captureRequested" | "muted") if current_attempt && diagnostics::enabled() => {
+            lease.log(
+                if value["event"] == "muted" {
+                    "muted"
+                } else {
+                    "captureRequested"
+                },
+                evidence().as_ref(),
+            );
         }
+        Some("failed") if current_attempt || (!lease.applied && attempt.is_empty()) => {
+            let evidence = evidence();
+            lease.log("captureFailed", evidence.as_ref());
+            let reason = if cfg!(target_os = "macos") {
+                evidence
+                    .and_then(|e| e.reason)
+                    .unwrap_or(CaptureFailure::Capture)
+            } else {
+                CaptureFailure::Capture
+            };
+            fault_locked(&mut h, reason.code());
+        }
+        Some("revoked") => fault_locked(&mut h, "capture_revoked"),
         _ => {}
     }
     true
 }
+
+fn newer_attempt(next: &str, current: &str) -> bool {
+    fn sequence(attempt: &str) -> Option<u64> {
+        let (time, sequence) = attempt.split_once('-')?;
+        // JS tickets contain a timestamp and monotonic document sequence.
+        (attempt.len() <= 40
+            && !time.is_empty()
+            && time
+                .bytes()
+                .chain(sequence.bytes())
+                .all(|b| b.is_ascii_digit()))
+        .then(|| sequence.parse().ok())
+        .flatten()
+    }
+    sequence(next).is_some_and(|next| next > sequence(current).unwrap_or(0))
+}
+
+// Serialize permission-probe registration against granting a hardware lease.
+pub fn register_inventory_probe<T>(
+    app: &AppHandle,
+    register: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let state = app.state::<super::Devices>();
+    let h = state.host.lock().map_err(|_| "audio bridge unavailable")?;
+    if h.runtime.lease.is_some() || h.runtime.live.as_ref().is_some_and(|live| live.held) {
+        return Err("請先放開 ESP32 PTT，等聽寫結束後再允許麥克風。".into());
+    }
+    register()
+}
 pub fn revoke_route(app: &AppHandle, finished: Option<(usize, usize)>) {
     let state = app.state::<super::Devices>();
-    let lease = state.host.lock().ok().and_then(|mut h| {
+    let retired = state.host.lock().ok().and_then(|mut h| {
         if finished.is_some_and(|(t, g)| {
             h.runtime
                 .lease
@@ -367,28 +584,54 @@ pub fn revoke_route(app: &AppHandle, finished: Option<(usize, usize)>) {
         }) {
             return None;
         }
-        h.bridge.lock().ok().map(|mut b| b.close());
-        h.runtime.lease.take()
+        let summary = h.bridge.lock().ok().and_then(|mut b| {
+            b.close();
+            diagnostics::enabled().then(|| b.diagnostic_summary())
+        });
+        h.runtime.lease.take().map(|lease| (lease, summary))
     });
-    if let Some(l) = lease {
+    if let Some((mut l, summary)) = retired {
+        l.log("revoked", summary);
         if let Some(w) = crate::get_tab_webview(app, l.tab) {
             let _ = w.eval(&format!(
-                "window.__GPT_WRAPPER_MIC_ROUTE__?.revokeDictationLease({});",
-                serde_json::to_string(&l.route).unwrap()
+                "if (location.origin === {}) window.__GPT_WRAPPER_MIC_ROUTE__?.revokeDictationLease({}, {});",
+                serde_json::to_string(&l.origin.ascii_serialization()).unwrap(),
+                serde_json::to_string(&l.route).unwrap(),
+                serde_json::to_string(&crate::microphone_script_token()).unwrap()
             ));
         }
     }
 }
-pub fn fault(app: &AppHandle, reason: &str) {
+pub fn fault(app: &AppHandle, reason: &'static str) {
     if let Ok(mut h) = app.state::<super::Devices>().host.lock() {
-        if let Some(live) = h.runtime.live.as_ref().filter(|l| l.held) {
-            h.interruption = Some(live.identity.device.clone());
+        fault_locked(&mut h, reason);
+    }
+}
+
+fn fault_locked(h: &mut super::host::HostState, reason: &'static str) {
+    if let Some(live) = h.runtime.live.as_ref().filter(|l| l.held) {
+        h.interruption = Some(live.identity.device.clone());
+    }
+    h.runtime.invalidate += 1;
+    h.runtime.cancelled = true;
+    h.sessions.clear();
+    h.runtime.route_error = Some(reason.into());
+    let bridge = h.bridge.lock().ok().and_then(|mut b| {
+        let summary = diagnostics::enabled().then(|| b.diagnostic_summary());
+        b.close();
+        summary
+    });
+    if diagnostics::enabled() {
+        if let Some(lease) = &h.runtime.lease {
+            diagnostics::log(
+                "fault",
+                json!({
+                    "provider": lease.provider.id(), "tab": lease.tab, "generation": lease.generation,
+                    "attempt": lease.attempt, "elapsedMs": lease.created.elapsed().as_millis(),
+                    "reason": reason, "bridgeBeforeClose": bridge,
+                }),
+            );
         }
-        h.runtime.invalidate += 1;
-        h.runtime.cancelled = true;
-        h.sessions.clear();
-        h.runtime.route_error = Some(reason.into());
-        h.bridge.lock().ok().map(|mut b| b.close());
     }
 }
 
@@ -433,5 +676,57 @@ pub fn tab_invalidated(app: &AppHandle, tab: usize) {
 pub fn close_bridge(bridge: &Arc<Mutex<Bridge>>) {
     if let Ok(mut b) = bridge.lock() {
         b.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_evidence_requires_exact_live_device_and_explicit_echo_cancellation_off() {
+        let verified = json!({
+            "exactIdMatch": true, "live": true, "muted": false,
+            "supported": {"echoCancellation": true, "noiseSuppression": null, "autoGainControl": null},
+            "requested": {"echoCancellation": false, "noiseSuppression": false, "autoGainControl": false},
+            "settings": {"echoCancellation": false, "noiseSuppression": null, "autoGainControl": null},
+        });
+        let accepts = |value| {
+            serde_json::from_value::<CaptureEvidence>(value).is_ok_and(|report| report.verified())
+        };
+        assert!(accepts(verified.clone()));
+        for (path, value) in [
+            ("/exactIdMatch", false.into()),
+            ("/live", false.into()),
+            ("/supported/echoCancellation", Value::Null),
+            ("/requested/echoCancellation", true.into()),
+            ("/settings/echoCancellation", Value::Null),
+            ("/settings/echoCancellation", true.into()),
+            ("/settings/noiseSuppression", true.into()),
+            ("/settings/autoGainControl", true.into()),
+        ] {
+            let mut bad = verified.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(!accepts(bad), "{path}");
+        }
+        let mut raw_page_data = verified;
+        raw_page_data["deviceId"] = "forbidden".into();
+        assert!(!accepts(raw_page_data));
+    }
+
+    #[test]
+    fn attempt_sequence_rejects_stale_duplicate_and_unsanitized_tickets() {
+        assert!(newer_attempt("1000-1", ""));
+        assert!(
+            newer_attempt("900-3", "1000-2"),
+            "document sequence survives clock changes"
+        );
+        assert!(!newer_attempt("1000-2", "900-3"));
+        assert!(!newer_attempt("1001-3", "900-3"));
+        assert!(!newer_attempt("raw-id-3", ""));
+        assert!(!newer_attempt(
+            "1000-99999999999999999999999999999999999999999",
+            ""
+        ));
     }
 }

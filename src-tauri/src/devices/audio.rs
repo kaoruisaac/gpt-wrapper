@@ -1,5 +1,6 @@
 //! P8AU and a bounded, fail-closed WASAPI/CoreAudio bridge. No PCM is persisted or logged.
 use super::{control::Replay, wire::unhex};
+use crate::audio_diagnostics as diagnostics;
 use aes_gcm::{
     aead::{Aead, Payload},
     Aes256Gcm, KeyInit, Nonce,
@@ -8,6 +9,7 @@ use aes_gcm::{
 use cpal::traits::HostTrait;
 use cpal::traits::{DeviceTrait, StreamTrait};
 use hkdf::Hkdf;
+use serde_json::{json, Value};
 use sha2::Sha256;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -110,6 +112,7 @@ pub struct Bridge {
     pub peak: f32,
     pub square_sum: f64,
     pub sample_count: u64,
+    rendered_frames: u64,
 }
 impl Default for Bridge {
     fn default() -> Self {
@@ -138,10 +141,25 @@ impl Default for Bridge {
             peak: 0.,
             square_sum: 0.,
             sample_count: 0,
+            rendered_frames: 0,
         }
     }
 }
 impl Bridge {
+    pub(super) fn diagnostic_summary(&self) -> Value {
+        let rms = if self.sample_count == 0 {
+            0.
+        } else {
+            (self.square_sum / self.sample_count as f64).sqrt()
+        };
+        json!({
+            "gate": self.gate, "callbackAgeMs": self.callback_at.elapsed().as_millis(),
+            "ready": self.ready(), "validPacketsTotal": self.valid, "rejectedPacketsTotal": self.rejected,
+            "outputFramesDuringGateTotal": self.rendered_frames, "resampledFramesTotal": self.sample_count,
+            "underrunsTotal": self.underruns, "peakTotal": self.peak, "rmsTotal": rms,
+            "pcmStalled": self.audio_stalled(),
+        })
+    }
     pub fn ready(&self) -> bool {
         !self.recheck
             && self.status == "Ready"
@@ -262,6 +280,7 @@ pub fn start(shared: Arc<Mutex<Bridge>>, stop: Arc<AtomicBool>) {
         let mut retry = true;
         let mut logged = Instant::now();
         let mut last_valid = 0;
+        let mut last_status = String::new();
         while !stop.load(Ordering::SeqCst) {
             if let Ok(mut b) = shared.lock() {
                 retry |= std::mem::take(&mut b.recheck);
@@ -269,7 +288,9 @@ pub fn start(shared: Arc<Mutex<Bridge>>, stop: Arc<AtomicBool>) {
             if retry {
                 opened = Instant::now();
                 retry = false;
-                stream = None;
+                if stream.take().is_some() && diagnostics::enabled() {
+                    diagnostics::log("bridgeStreamStopped", json!({"reason": "recheck"}));
+                }
                 if let Ok(mut b) = shared.lock() {
                     b.close();
                     b.status = "Starting".into();
@@ -314,18 +335,40 @@ pub fn start(shared: Arc<Mutex<Bridge>>, stop: Arc<AtomicBool>) {
                     }
                 }
             }
+            if diagnostics::enabled() {
+                let change = shared.lock().ok().and_then(|b| {
+                    if last_status == b.status {
+                        return None;
+                    }
+                    last_status.clone_from(&b.status);
+                    Some(
+                        json!({"status": b.status, "elapsedMs": opened.elapsed().as_millis(),
+                        "bridge": b.diagnostic_summary()}),
+                    )
+                });
+                if let Some(change) = change {
+                    diagnostics::log("bridgeState", change);
+                }
+            }
             if logged.elapsed() >= Duration::from_secs(10) {
                 logged = Instant::now();
-                if let Ok(b) = shared.lock() {
-                    if b.valid != last_valid {
-                        last_valid = b.valid;
-                        let rms = if b.sample_count > 0 {
-                            (b.square_sum / b.sample_count as f64).sqrt()
-                        } else {
-                            0.
-                        };
-                        eprintln!("[esp32-audio] valid={} rejected={} underruns={} max_queue={} peak={:.4} rms={:.4} limiter={:.4}",b.valid,b.rejected,b.underruns,b.max_queue,b.peak,rms,b.limiter);
+                let summary = shared.lock().ok().and_then(|b| {
+                    if b.valid == last_valid { return None; }
+                    last_valid = b.valid;
+                    if diagnostics::enabled() {
+                        Some(b.diagnostic_summary())
+                    } else {
+                        #[cfg(windows)]
+                        {
+                            let rms = if b.sample_count > 0 { (b.square_sum / b.sample_count as f64).sqrt() } else { 0. };
+                            eprintln!("[esp32-audio] valid={} rejected={} underruns={} max_queue={} peak={:.4} rms={:.4} limiter={:.4}",
+                                b.valid, b.rejected, b.underruns, b.max_queue, b.peak, rms, b.limiter);
+                        }
+                        None
                     }
+                });
+                if let Some(summary) = summary {
+                    diagnostics::log("bridgeAudio", summary);
                 }
             }
             thread::sleep(Duration::from_millis(50));
@@ -335,6 +378,9 @@ pub fn start(shared: Arc<Mutex<Bridge>>, stop: Arc<AtomicBool>) {
             b.status = "Unavailable: stopped".into();
         }
         drop(stream);
+        if diagnostics::enabled() {
+            diagnostics::log("bridgeStreamStopped", json!({"reason": "workerStopped"}));
+        }
     });
 }
 #[cfg(windows)]
@@ -430,6 +476,9 @@ fn open(shared: Arc<Mutex<Bridge>>) -> Result<(cpal::Stream, Option<String>), &'
                             b.close();
                             return;
                         }
+                        if b.gate {
+                            b.rendered_frames += (out.len() / channels) as u64;
+                        }
                         for frame in out.chunks_mut(channels) {
                             let v = b.next();
                             for sample in frame {
@@ -455,6 +504,16 @@ fn open(shared: Arc<Mutex<Bridge>>) -> Result<(cpal::Stream, Option<String>), &'
         cpal::SampleFormat::U16 => build::<u16>(&device, &config, shared, channels),
         _ => Err("format_unsupported"),
     }?;
+    if diagnostics::enabled() {
+        diagnostics::log(
+            "bridgeStreamOpened",
+            json!({
+                "endpointUid": identity, "endpointName": capture_label,
+                "sampleRate": config.sample_rate.0, "channels": channels,
+                "selection": "explicitLoopback",
+            }),
+        );
+    }
     shared_label
         .lock()
         .map_err(|_| "worker_failed")?

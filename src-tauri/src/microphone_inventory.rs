@@ -3,17 +3,18 @@
 //! WebView2; device IDs are only ever used in the origin that produced them.
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager, Webview};
 use uuid::Uuid;
 
 use super::{ensure_settings_webview, TabState};
+use crate::audio_diagnostics as diagnostics;
 use crate::general_settings::{GeneralSettingsState, MicrophoneBinding, PreferredMicrophone};
 use crate::provider::Provider;
 
@@ -27,7 +28,7 @@ fn provider_name(provider: Provider) -> &'static str {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InputDevice {
     pub device_id: String,
     pub group_id: String,
@@ -40,6 +41,7 @@ pub struct Inventory {
     pub devices: Vec<InputDevice>,
     pub status: &'static str,
     pub detail: String,
+    pub can_request_access: bool,
     // Which provider origin produced these IDs, and how that provider
     // currently obtains the shared choice.
     pub provider: Provider,
@@ -51,16 +53,126 @@ pub struct Inventory {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct InventoryMessage {
-    kind: String,
+    #[serde(rename = "kind")]
+    _kind: String,
     request_id: String,
     #[serde(default)]
     devices: Vec<InputDevice>,
     #[serde(default)]
-    error: Option<String>,
+    error: Option<InventoryError>,
+    counts: Option<InventoryCounts>,
+    permission: Option<InventoryPermission>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InventoryCounts {
+    raw: usize,
+    missing_ids: usize,
+    pseudo: usize,
+    unnamed: usize,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum InventoryPermission {
+    Unknown,
+    Granted,
+    Denied,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+enum InventoryError {
+    NotAllowedError,
+    SecurityError,
+    NotFoundError,
+    NotReadableError,
+    NotSupportedError,
+    AbortError,
+    UnknownError,
+    Busy,
+}
+
+impl InventoryMessage {
+    fn valid(&self, request_access: bool) -> bool {
+        if self.error.is_some() {
+            return self.devices.is_empty() && self.counts.is_none() && self.permission.is_none();
+        }
+        let (Some(counts), Some(permission)) = (&self.counts, self.permission) else {
+            return false;
+        };
+        if (request_access && permission != InventoryPermission::Granted)
+            || counts.raw > 128
+            || counts.unnamed > counts.raw
+            || counts.missing_ids > counts.raw
+            || counts.pseudo > counts.raw
+            || self.devices.len() > counts.raw
+            || counts.raw != counts.missing_ids + counts.pseudo + self.devices.len()
+        {
+            return false;
+        }
+        let unnamed = self
+            .devices
+            .iter()
+            .filter(|d| d.label.trim().is_empty())
+            .count();
+        if counts.unnamed < unnamed || counts.unnamed > unnamed + counts.missing_ids + counts.pseudo
+        {
+            return false;
+        }
+        let mut ids = HashSet::new();
+        self.devices.iter().all(|d| {
+            !d.device_id.is_empty()
+                && !matches!(d.device_id.as_str(), "default" | "communications")
+                && d.device_id.len() <= 1024
+                && d.group_id.len() <= 1024
+                && d.label.len() <= 512
+                && ids.insert(&d.device_id)
+        })
+    }
+
+    fn status(&self) -> &'static str {
+        match self.error {
+            Some(InventoryError::NotAllowedError | InventoryError::SecurityError) => "denied",
+            Some(InventoryError::NotFoundError) => "noDevices",
+            Some(InventoryError::NotSupportedError) => "unsupported",
+            Some(InventoryError::NotReadableError) => "unreadable",
+            Some(InventoryError::AbortError | InventoryError::UnknownError) => "unavailable",
+            Some(InventoryError::Busy) => "busy",
+            None if self.permission == Some(InventoryPermission::Denied) => "denied",
+            None => {
+                let counts = self.counts.as_ref().expect("validated inventory");
+                let named = self
+                    .devices
+                    .iter()
+                    .filter(|d| !d.label.trim().is_empty())
+                    .count();
+                let granted = self.permission == Some(InventoryPermission::Granted);
+                if named > 0 && (granted || named == self.devices.len()) {
+                    "ready"
+                } else if granted {
+                    "noSelectable"
+                } else if counts.raw == 0 {
+                    "empty"
+                } else if counts.pseudo == counts.raw {
+                    "pseudoOnly"
+                } else {
+                    "needsPermission"
+                }
+            }
+        }
+    }
 }
 
 type Reply = mpsc::Sender<Result<Inventory, String>>;
-pub struct InventoryBridge(Mutex<HashMap<String, (usize, Reply)>>);
+struct PendingInventory {
+    tab: usize,
+    origin: url::Origin,
+    access: bool,
+    sender: Reply,
+    started: Instant,
+}
+pub struct InventoryBridge(Mutex<HashMap<String, PendingInventory>>);
 
 // The epoch identifies the currently authorized choice. There is no global
 // error lock: only acknowledgements and the latest per-tab attempt are shared.
@@ -194,7 +306,7 @@ pub fn handle_route_message(app: &AppHandle, tab_id: usize, source: &str, raw: &
         return false;
     };
     let trusted = tab_source_trusted(app, tab_id, source);
-    if trusted && crate::devices::runtime::route_message(app, tab_id, &value) {
+    if trusted && crate::devices::runtime::route_message(app, tab_id, source, &value) {
         return true;
     }
     if value.get("kind").and_then(|kind| kind.as_str()) != Some("gpt-wrapper-microphone-route") {
@@ -288,6 +400,7 @@ pub fn sync_tab(app: &AppHandle, tab_id: usize, webview: &Webview) -> Result<(),
     if !provider.trusts_url(&url) {
         return Ok(());
     }
+    let host = url.host_str().expect("trusted provider URL has a host");
     let settings = app.state::<GeneralSettingsState>();
     let routing = app.state::<MicrophoneRouting>();
     // Read a stable version: a concurrent selection must not pair old A
@@ -296,14 +409,15 @@ pub fn sync_tab(app: &AppHandle, tab_id: usize, webview: &Webview) -> Result<(),
     // match by name in that origin).
     let (selection, epoch) = loop {
         let before = routing.epoch.load(Ordering::SeqCst);
-        let selection = settings.microphone_policy(provider)?;
+        let selection = settings.microphone_policy_at(provider, host)?;
         let after = routing.epoch.load(Ordering::SeqCst);
         if before == after {
             break (selection, after);
         }
     };
     let script = format!(
-        "window.__GPT_WRAPPER_MIC_ROUTE__?.configure({}, {});",
+        "if (location.origin === {}) window.__GPT_WRAPPER_MIC_ROUTE__?.configure({}, {});",
+        serde_json::to_string(&url.origin().ascii_serialization()).map_err(|e| e.to_string())?,
         serde_json::to_string(&selection).map_err(|e| e.to_string())?,
         epoch
     );
@@ -352,7 +466,10 @@ pub fn ptt_start_guard(app: &AppHandle, tab_id: usize) -> Result<(), String> {
             let _ = sync_tab(app, tab_id, &tab);
         }
         if let Some(reason) = unresolved {
-            return Err(unresolved_message(super::tab_provider(app, tab_id), &reason));
+            return Err(unresolved_message(
+                super::tab_provider(app, tab_id),
+                &reason,
+            ));
         }
         return Err("麥克風設定尚未同步至分頁，請再試一次。".into());
     }
@@ -365,6 +482,8 @@ pub fn show_ptt_error(app: &AppHandle, tab_id: Option<usize>, reason: &str) {
         if let Some(tab) = super::get_tab_webview(app, tab_id) {
             let error_type = if reason.contains("尚未同步") {
                 "pending"
+            } else if reason == "inventory_permission_pending" {
+                "busy"
             } else if reason.contains("無法辨識所選麥克風") {
                 "confirm"
             } else {
@@ -390,11 +509,12 @@ impl InventoryBridge {
     pub fn new() -> Self {
         Self(Mutex::new(HashMap::new()))
     }
-    fn add(&self, id: String, tab_id: usize, sender: Reply) -> Result<(), String> {
-        self.0
-            .lock()
-            .map_err(|_| "inventory mutex poisoned".to_string())?
-            .insert(id, (tab_id, sender));
+    fn add(&self, id: String, request: PendingInventory) -> Result<(), String> {
+        let mut pending = self.0.lock().map_err(|_| "inventory mutex poisoned")?;
+        if request.access && pending.values().any(|p| p.access) {
+            return Err("已有麥克風權限要求，請先完成或關閉該分頁後重試。".into());
+        }
+        pending.insert(id, request);
         Ok(())
     }
     fn remove(&self, id: &str) {
@@ -402,109 +522,139 @@ impl InventoryBridge {
             pending.remove(id);
         }
     }
+    pub fn forget_tab(&self, tab: usize) {
+        if let Ok(mut pending) = self.0.lock() {
+            pending.retain(|_, request| request.tab != tab);
+        }
+    }
+    pub fn access_pending(&self) -> bool {
+        self.0
+            .lock()
+            .map_or(true, |pending| pending.values().any(|p| p.access))
+    }
+    fn take(&self, id: &str, tab: usize, origin: &url::Origin) -> Option<PendingInventory> {
+        let mut pending = self.0.lock().ok()?;
+        pending
+            .get(id)
+            .filter(|p| p.tab == tab && &p.origin == origin)?;
+        pending.remove(id)
+    }
 }
 
 pub fn handle_message(app: &AppHandle, tab_id: usize, source: &str, raw: &str) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
         return false;
     };
-    if value.get("kind").and_then(|kind| kind.as_str()) != Some("gpt-wrapper-microphone-inventory")
-    {
+    if value["kind"] != "gpt-wrapper-microphone-inventory" {
         return false;
-    }
-    if !tab_source_trusted(app, tab_id, source) {
-        return true;
     }
     let Some(provider) = super::tab_provider(app, tab_id) else {
         return true;
     };
-    let name = provider_name(provider);
+    let Ok(url) = url::Url::parse(source) else {
+        return true;
+    };
+    if !provider.trusts_url(&url) {
+        return true;
+    }
     let Ok(message) = serde_json::from_value::<InventoryMessage>(value) else {
         return true;
     };
-    if message.kind != "gpt-wrapper-microphone-inventory" || message.request_id.len() > 100 {
+    let origin = url.origin();
+    let Some(request) = app
+        .state::<InventoryBridge>()
+        .take(&message.request_id, tab_id, &origin)
+    else {
+        return true;
+    };
+    if !message.valid(request.access) {
+        let _ = request
+            .sender
+            .send(Err("麥克風清單回應無效，請重新整理。".into()));
         return true;
     }
-    let state = app.state::<InventoryBridge>();
-    let Ok(mut pending) = state.0.lock() else {
-        return true;
-    };
-    let Some((requested_tab, _)) = pending.get(&message.request_id) else {
-        return true;
-    };
-    if *requested_tab != tab_id {
-        return true;
+
+    let name = provider_name(provider);
+    let status = message.status();
+    if diagnostics::enabled() {
+        diagnostics::log(
+            "inventory",
+            serde_json::json!({
+                "provider": provider.id(), "tab": tab_id, "elapsedMs": request.started.elapsed().as_millis(),
+                "accessRequested": request.access, "status": status, "counts": message.counts,
+                "filtered": message.devices.len(), "permission": message.permission, "error": message.error,
+            }),
+        );
     }
-    let Some((_, sender)) = pending.remove(&message.request_id) else {
-        return true;
+    let host = url.host_str().expect("trusted provider URL has a host");
+    let settings = app.state::<GeneralSettingsState>();
+    let binding = settings
+        .microphone_binding_at(provider, host)
+        .unwrap_or(MicrophoneBinding::NeedsConfirmation);
+    let selected_device_id = match settings.microphone_policy_at(provider, host) {
+        Ok(crate::general_settings::MicrophonePolicy::Device {
+            device_id,
+            resolve: false,
+            ..
+        }) => Some(device_id),
+        _ => None,
     };
-    drop(pending);
-    let result = if let Some(error) = message.error {
-        Err(format!(
-            "{name} 麥克風權限或清單讀取失敗：{}",
-            error.chars().take(120).collect::<String>()
-        ))
-    } else if message.devices.len() > 128
-        || message.devices.iter().any(|device| {
-            device.device_id.len() > 1024
-                || device.group_id.len() > 1024
-                || device.label.len() > 512
-        })
-    {
-        Err("microphone inventory response rejected".into())
+    let guidance = if cfg!(target_os = "macos") {
+        "請確認網站權限與 macOS「系統設定 → 隱私權與安全性 → 麥克風」。"
     } else {
-        let mut devices = message.devices;
-        devices.retain(|device| {
-            !device.device_id.is_empty()
-                && !matches!(device.device_id.as_str(), "default" | "communications")
-        });
-        let has_unnamed = devices.iter().any(|device| device.label.is_empty());
-        let origin = provider.hosts()[0];
-        let settings = app.state::<GeneralSettingsState>();
-        let binding = settings
-            .microphone_binding(provider)
-            .unwrap_or(MicrophoneBinding::NeedsConfirmation);
-        let selected_device_id = match settings.microphone_policy(provider) {
-            Ok(crate::general_settings::MicrophonePolicy::Device {
-                device_id,
-                resolve: false,
-                ..
-            }) => Some(device_id),
-            _ => None,
-        };
-        Ok(Inventory {
-            devices,
-            status: if has_unnamed {
-                "needsPermission"
-            } else {
-                "ready"
-            },
-            detail: if has_unnamed {
-                format!("裝置名稱受權限限制。請按「允許 {name} 麥克風」或在 {name} 頁面允許麥克風權限後重新整理。")
-            } else {
-                format!("來自 {name}（https://{origin}）分頁的音訊輸入清單。")
-            },
-            provider,
-            origin: format!("https://{origin}"),
-            binding,
-            selected_device_id,
-        })
+        "請確認網站與作業系統的麥克風權限。"
     };
-    let _ = sender.send(result);
+    let detail = match status {
+        "ready" => "已讀取可選用的音訊輸入裝置。".into(),
+        "denied" => format!("{name} 麥克風權限遭拒。{guidance}確認後可重試。"),
+        "empty" => format!("{name} 尚未列出音訊輸入。可先允許麥克風，再確認裝置是否已連接。"),
+        "pseudoOnly" => "目前只有系統預設或通訊項目。允許麥克風後可重新列出可選的裝置。".into(),
+        "needsPermission" => format!("{name} 隱藏了裝置名稱或識別資料。請先允許麥克風。"),
+        "noSelectable" => "已取得麥克風權限，目前沒有可選裝置。請確認裝置連線後重新整理。".into(),
+        "noDevices" => "系統找不到可用的音訊輸入。請確認裝置連線後重新整理。".into(),
+        "unreadable" => "裝置目前無法讀取。請確認裝置連線、關閉占用裝置的程式，再重試。".into(),
+        "unsupported" => "此分頁環境不支援麥克風存取或裝置列舉。".into(),
+        "busy" => "請先完成權限確認，或等目前的 ESP32 聽寫結束再試。".into(),
+        _ => "無法讀取麥克風清單。請重新整理或重試權限要求。".into(),
+    };
+    let _ = request.sender.send(Ok(Inventory {
+        devices: message.devices,
+        status,
+        detail,
+        can_request_access: matches!(
+            status,
+            "needsPermission"
+                | "denied"
+                | "empty"
+                | "pseudoOnly"
+                | "unreadable"
+                | "unavailable"
+                | "busy"
+        ),
+        provider,
+        origin: origin.ascii_serialization(),
+        binding,
+        selected_device_id,
+    }));
     true
 }
 
 // Only a loaded tab of the requested provider, on that provider's trusted
 // origin, can answer for that provider. Another provider's list is never
 // reported in its place.
-fn trusted_inventory_webview(app: &AppHandle, provider: Provider) -> Result<(usize, Webview), String> {
+fn trusted_inventory_webview(
+    app: &AppHandle,
+    provider: Provider,
+) -> Result<(usize, Webview, url::Origin), String> {
     let tabs = app.state::<TabState>();
     let tabs = tabs.lock()?;
     let active = tabs.active_tab_id;
     let mut candidates = tabs
         .contexts
         .iter()
-        .filter(|(_, context)| context.provider == provider)
+        .filter(|(tab_id, context)| {
+            context.provider == provider && tabs.loaded_tabs.contains(tab_id)
+        })
         .map(|(tab_id, _)| *tab_id)
         .collect::<Vec<_>>();
     candidates.sort_by_key(|tab_id| (*tab_id != active.unwrap_or(0), *tab_id));
@@ -514,12 +664,14 @@ fn trusted_inventory_webview(app: &AppHandle, provider: Provider) -> Result<(usi
         };
         if let Ok(url) = webview.url() {
             if provider.trusts_url(&url) {
-                return Ok((tab_id, webview));
+                return Ok((tab_id, webview, url.origin()));
             }
         }
     }
     let name = provider_name(provider);
-    Err(format!("沒有可用的 {name} 頁面。請先開啟並載入 {name} 分頁。"))
+    Err(format!(
+        "沒有可用的 {name} 頁面。請先開啟並載入 {name} 分頁。"
+    ))
 }
 
 async fn query_inventory(
@@ -527,28 +679,84 @@ async fn query_inventory(
     provider: Provider,
     request_access: bool,
 ) -> Result<Inventory, String> {
-    let (tab_id, webview) = trusted_inventory_webview(&app, provider)?;
+    let (tab_id, webview, origin) = trusted_inventory_webview(&app, provider)?;
     let name = provider_name(provider);
     let request_id = Uuid::new_v4().to_string();
     let (sender, receiver) = mpsc::channel();
     let state = app.state::<InventoryBridge>();
-    state.add(request_id.clone(), tab_id, sender)?;
-    let method = if request_access { "requestAccess" } else { "query" };
+    let encoded_origin =
+        serde_json::to_string(&origin.ascii_serialization()).map_err(|e| e.to_string())?;
+    let register = || {
+        state.add(
+            request_id.clone(),
+            PendingInventory {
+                tab: tab_id,
+                origin,
+                access: request_access,
+                sender,
+                started: Instant::now(),
+            },
+        )
+    };
+    if request_access && cfg!(target_os = "macos") {
+        crate::devices::runtime::register_inventory_probe(&app, register)?;
+    } else {
+        register()?;
+    }
+    let method = if request_access {
+        "requestAccess"
+    } else {
+        "query"
+    };
+    let encoded_id = serde_json::to_string(&request_id).map_err(|e| e.to_string())?;
+    let token =
+        serde_json::to_string(&crate::microphone_script_token()).map_err(|e| e.to_string())?;
     let script = format!(
-        "window.__GPT_WRAPPER_MIC_INVENTORY__?.{method}({});",
-        serde_json::to_string(&request_id).map_err(|error| error.to_string())?
+        "if (location.origin === {encoded_origin}) window.__GPT_WRAPPER_MIC_INVENTORY__?.{method}({encoded_id}, {encoded_origin}, {token});"
     );
     if let Err(error) = webview.eval(&script) {
         state.remove(&request_id);
         return Err(format!("無法查詢 {name} 麥克風清單：{error}"));
     }
-    // A permission prompt waits for the user.
     let timeout = Duration::from_secs(if request_access { 60 } else { 5 });
     let result = tauri::async_runtime::spawn_blocking(move || receiver.recv_timeout(timeout))
         .await
         .map_err(|error| error.to_string())?;
-    app.state::<InventoryBridge>().remove(&request_id);
-    result.map_err(|_| format!("{name} 音訊裝置查詢逾時，請重整頁面或確認權限。"))?
+    match result {
+        Ok(result) => {
+            if request_access
+                && result
+                    .as_ref()
+                    .is_ok_and(|inventory| inventory.status == "ready")
+            {
+                // Same epoch only. Resolves an unresolved per-origin preference without
+                // replacing a choice or stopping currently managed tracks.
+                let routing = app.state::<MicrophoneRouting>();
+                let epoch = routing.epoch.load(Ordering::SeqCst);
+                if routing.unresolved_reason(tab_id, epoch).is_some() {
+                    let _ = sync_tab(&app, tab_id, &webview);
+                }
+            }
+            result
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            if request_access {
+                // Keep the reservation until the page confirms cleanup or navigates
+                // away. A pending WebKit prompt cannot be aborted from JavaScript.
+                let _ = webview.eval(&format!(
+                    "if (location.origin === {encoded_origin}) window.__GPT_WRAPPER_MIC_INVENTORY__?.cancelAccess({encoded_id}, {token});"
+                ));
+            } else {
+                state.remove(&request_id);
+            }
+            Err(format!(
+                "{name} 音訊裝置查詢逾時，請完成權限確認或重新載入分頁後重試。"
+            ))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(format!("{name} 分頁已變更，請重新整理麥克風清單。"))
+        }
+    }
 }
 
 #[tauri::command]
@@ -584,10 +792,12 @@ pub async fn set_preferred_microphone(
     webview: Webview,
     preference: PreferredMicrophone,
     provider: Option<Provider>,
+    origin: Option<String>,
 ) -> Result<PreferredMicrophone, String> {
     ensure_settings_webview(&webview)?;
     // The device ID is validated in the inventory of the provider it came from.
     let provider = provider.unwrap_or_default();
+    let mut host = provider.hosts()[0].to_string();
     if let PreferredMicrophone::Device {
         device_id,
         label,
@@ -595,20 +805,27 @@ pub async fn set_preferred_microphone(
     } = &preference
     {
         let inventory = query_inventory(app.clone(), provider, false).await?;
-        if inventory.status != "ready"
+        if origin
+            .as_deref()
+            .is_some_and(|expected| expected != inventory.origin)
+            || inventory.status != "ready"
             || !inventory.devices.iter().any(|input| {
                 input.device_id == *device_id
                     && input.label == *label
                     && input.group_id == *group_id
-                    && !input.label.is_empty()
+                    && !input.label.trim().is_empty()
             })
         {
             return Err("所選麥克風已變更或不可用，請重新整理音源清單後選取。".into());
         }
+        host = url::Url::parse(&inventory.origin)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .ok_or("麥克風清單來源無效")?;
     }
     let saved = app
         .state::<GeneralSettingsState>()
-        .set_microphone_for(provider, preference)?;
+        .set_microphone_for_origin(provider, &host, preference)?;
     app.state::<MicrophoneRouting>().reset_for_explicit_choice();
     sync_all_tabs(&app);
     Ok(saved)
@@ -661,8 +878,15 @@ mod tests {
             Some("other")
         );
         route.mark_unresolved(2, generation, "ambiguous");
-        assert_eq!(route.unresolved_reason(2, generation).as_deref(), Some("ambiguous"));
-        assert_eq!(route.unresolved_reason(2, generation + 1), None, "stale epoch");
+        assert_eq!(
+            route.unresolved_reason(2, generation).as_deref(),
+            Some("ambiguous")
+        );
+        assert_eq!(
+            route.unresolved_reason(2, generation + 1),
+            None,
+            "stale epoch"
+        );
         route.mark_ready(2, generation);
         assert_eq!(route.unresolved_reason(2, generation), None);
         route.mark_unresolved(2, generation, "missing");
@@ -691,6 +915,131 @@ mod tests {
         assert!(text.contains("多個同名裝置"));
         assert!(text.contains("無法辨識所選麥克風"));
         assert!(!unresolved_message(Some(Provider::Chatgpt), "permission").contains("Claude"));
+    }
+
+    #[test]
+    fn inventory_status_distinguishes_hidden_empty_denied_and_unavailable() {
+        for (raw, ids, pseudo, unnamed, devices, permission, status) in [
+            (0, 0, 0, 0, "[]", "unknown", "empty"),
+            (1, 0, 1, 0, "[]", "unknown", "pseudoOnly"),
+            (1, 1, 0, 1, "[]", "unknown", "needsPermission"),
+            (0, 0, 0, 0, "[]", "denied", "denied"),
+            (1, 0, 1, 0, "[]", "granted", "noSelectable"),
+            (0, 0, 0, 0, "[]", "granted", "noSelectable"),
+            (
+                1,
+                0,
+                0,
+                1,
+                r#"[{"deviceId":"hid","label":"","groupId":""}]"#,
+                "unknown",
+                "needsPermission",
+            ),
+            (
+                2,
+                0,
+                0,
+                1,
+                r#"[{"deviceId":"hid","label":"","groupId":""},{"deviceId":"usb","label":"USB","groupId":"g"}]"#,
+                "unknown",
+                "needsPermission",
+            ),
+            (
+                2,
+                0,
+                0,
+                1,
+                r#"[{"deviceId":"hid","label":"","groupId":""},{"deviceId":"usb","label":"USB","groupId":"g"}]"#,
+                "granted",
+                "ready",
+            ),
+            (
+                2,
+                0,
+                0,
+                0,
+                r#"[{"deviceId":"usb-a","label":"USB","groupId":"g"},{"deviceId":"usb-b","label":"USB","groupId":"h"}]"#,
+                "unknown",
+                "ready",
+            ),
+        ] {
+            let msg: InventoryMessage = serde_json::from_str(&format!(
+                r#"{{"kind":"gpt-wrapper-microphone-inventory","requestId":"request","permission":"{permission}",
+                     "counts":{{"raw":{raw},"missingIds":{ids},"pseudo":{pseudo},"unnamed":{unnamed}}},
+                     "devices":{devices}}}"#
+            )).unwrap();
+            assert!(msg.valid(permission == "granted"));
+            assert_eq!(msg.status(), status);
+        }
+        for (error, status) in [
+            ("NotAllowedError", "denied"),
+            ("NotFoundError", "noDevices"),
+            ("NotReadableError", "unreadable"),
+            ("NotSupportedError", "unsupported"),
+            ("AbortError", "unavailable"),
+            ("Busy", "busy"),
+        ] {
+            let msg: InventoryMessage = serde_json::from_value(serde_json::json!({
+                "kind": "gpt-wrapper-microphone-inventory", "requestId": "request", "error": error,
+            }))
+            .unwrap();
+            assert!(msg.valid(true));
+            assert_eq!(msg.status(), status);
+        }
+    }
+
+    #[test]
+    fn inventory_validation_rejects_inconsistent_counts_and_ids() {
+        let base = serde_json::json!({
+            "kind": "gpt-wrapper-microphone-inventory", "requestId": "request", "permission": "unknown",
+            "counts": {"raw": 2, "missingIds": 0, "pseudo": 0, "unnamed": 0},
+            "devices": [
+                {"deviceId": "one", "label": "Same device name", "groupId": "g1"},
+                {"deviceId": "two", "label": "Same device name", "groupId": "g2"}
+            ],
+        });
+        let valid = |value| {
+            serde_json::from_value::<InventoryMessage>(value)
+                .unwrap()
+                .valid(false)
+        };
+        assert!(valid(base.clone()));
+        assert!(!serde_json::from_value::<InventoryMessage>(base.clone())
+            .unwrap()
+            .valid(true));
+        let mut forged = base.clone();
+        forged["counts"]["raw"] = 1.into();
+        assert!(!valid(forged));
+        for id in ["", "default", "communications", "one"] {
+            let mut forged = base.clone();
+            forged["devices"][1]["deviceId"] = id.into();
+            assert!(!valid(forged));
+        }
+    }
+
+    #[test]
+    fn inventory_pending_requests_are_tab_origin_and_request_scoped() {
+        let bridge = InventoryBridge::new();
+        let origin = url::Url::parse("https://chatgpt.com").unwrap().origin();
+        let other = url::Url::parse("https://chat.openai.com").unwrap().origin();
+        let request = |tab, access| PendingInventory {
+            tab,
+            origin: origin.clone(),
+            access,
+            sender: mpsc::channel().0,
+            started: Instant::now(),
+        };
+        bridge.add("access".into(), request(1, true)).unwrap();
+        assert!(bridge.access_pending());
+        assert!(bridge.add("other probe".into(), request(2, true)).is_err());
+        bridge.add("refresh".into(), request(2, false)).unwrap();
+        assert!(bridge.take("access", 2, &origin).is_none());
+        assert!(bridge.take("access", 1, &other).is_none());
+        assert!(bridge.take("refresh", 2, &origin).is_some());
+        assert!(bridge.take("refresh", 2, &origin).is_none());
+        bridge.forget_tab(1);
+        assert!(bridge.take("access", 1, &origin).is_none());
+        assert!(!bridge.access_pending());
     }
 
     #[test]

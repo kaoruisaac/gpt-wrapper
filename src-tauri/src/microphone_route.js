@@ -4,6 +4,8 @@
   // Rust pins the tab's provider here; an unpinned copy (tests) derives it
   // from the trusted host. A pinned tab never routes another provider's page.
   const PINNED = /*GPT_WRAPPER_PROVIDER*/null;
+  const MACOS = /*GPT_WRAPPER_MACOS*/false;
+  const HOST_TOKEN = /*GPT_WRAPPER_MIC_TOKEN*/null;
   const PROVIDERS = {
     chatgpt: {
       name: "ChatGPT", hosts: ["chatgpt.com", "chat.openai.com"],
@@ -34,9 +36,9 @@
   // A new page must receive its preference before starting either mode.
   let policy = null, epoch = -1, intent = null, lastTicket = null, sequence = 0;
   let deviceLease = null;
-  const devicePost = (event, lease, attempt = "") => {
+  const devicePost = (event, lease, attempt = "", evidence = null) => {
     try { (window.chrome?.webview ?? window.webkit?.messageHandlers?.gptWrapper)?.postMessage(JSON.stringify({
-      kind: "gpt-wrapper-device-route", event, lease: lease.id, attempt,
+      kind: "gpt-wrapper-device-route", event, lease: lease.id, attempt, evidence,
     })); } catch { /* Host watchdog remains closed without evidence. */ }
   };
   const revokeDevice = (id) => {
@@ -60,7 +62,15 @@
   };
   const reasonText = {
     unavailable: "選定的麥克風目前無法使用。可直接重試，或到 Settings → General 檢查裝置。",
-    permission: `${site.name} 麥克風權限被拒絕。請檢查網站權限後重試。`,
+    permission: MACOS
+      ? `${site.name} 麥克風權限被拒絕。請確認網站權限及 macOS「系統設定 → 隱私權與安全性 → 麥克風」。`
+      : `${site.name} 麥克風權限被拒絕。請檢查網站權限後重試。`,
+    constraints: "WebKit 拒絕 BlackHole 裝置或必要的回音消除設定。請檢查診斷紀錄後重試。",
+    processingUnsupported: "WebKit 無法要求停用 BlackHole 回音消除。已停止 ESP32 收音，請檢查診斷紀錄。",
+    processingUnverified: "WebKit 未回報 BlackHole 回音消除狀態。已停止 ESP32 收音，請檢查診斷紀錄。",
+    processingEnabled: "WebKit 回報 BlackHole 仍啟用了音訊處理。已停止 ESP32 收音，請檢查診斷紀錄。",
+    ended: "BlackHole 音軌已結束。請放開 PTT 後重試。",
+    busy: "正在取得麥克風權限。請完成權限確認後重試 PTT。",
     confirm: `${site.name} 無法唯一辨識所選麥克風。請到 Settings → General，選擇 ${site.name} 來源後重新確認麥克風。`,
     mismatch: "取得的音源與所選麥克風不同，已停止該次收音。",
     pending: "麥克風設定同步中，請稍後再試。",
@@ -100,11 +110,23 @@
   const hideError = () => { if (toast?.isConnected) toast.remove(); };
   // Dictation can fail after a PTT Up. Voice errors must remain local to the
   // current tab and never be forwarded to the PTT cancellation path.
-  const fail = (reason, ticket) => {
+  const fail = (reason, ticket, evidence = null) => {
     if (!ticket || ticket !== lastTicket || ticket.epoch !== epoch || ticket.failed) return;
     if (ticket.purpose === "voice" && ticket !== intent) return;
     ticket.failed = true;
-    if (ticket.lease) devicePost("failed", ticket.lease, ticket.id);
+    if (ticket.lease) {
+      const lease = ticket.lease;
+      if (lease !== deviceLease || lease.revoked) return;
+      if (MACOS) lease.failed = true;
+      devicePost("failed", lease, ticket.id, { ...evidence, reason });
+      if (MACOS) {
+        for (const track of lease.tracks) {
+          try { track.stop(); } catch {}
+          managedTracks.delete(track);
+        }
+        lease.tracks.clear();
+      }
+    }
     notify("error", reason, ticket);
     showError(reason);
   };
@@ -139,9 +161,14 @@
       showError(policy?.unresolved ? "confirm" : "pending");
       return;
     }
+    if (purpose === "dictation" && MACOS && deviceLease && (!deviceLease.deviceId || deviceLease.failed)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
     hideError();
     intent = newTicket(purpose);
-    if (purpose === "dictation" && deviceLease?.deviceId && !deviceLease.revoked) {
+    if (purpose === "dictation" && deviceLease?.deviceId && !deviceLease.revoked && !deviceLease.failed) {
       intent.lease = deviceLease;
       devicePost("attempt", deviceLease, intent.id);
     }
@@ -182,7 +209,7 @@
       return Reflect.apply(nativeCapture, this, args);
 
     const lease = ticket.lease;
-    if (lease && (lease !== deviceLease || lease.revoked)) {
+    if (lease && (lease !== deviceLease || lease.revoked || lease.failed)) {
       return Promise.reject(new DOMException("Dictation lease revoked", "NotReadableError"));
     }
     if (!lease && policy.mode === "default") {
@@ -215,20 +242,70 @@
     const selected = lease ? lease.deviceId : policy.deviceId;
     const original = typeof audio === "object" ? audio : {};
     const constraints = { ...args[0], audio: { ...original, deviceId: { exact: selected } } };
+    const raw = MACOS && !!lease;
+    const evidence = {};
+    if (raw) {
+      let supported;
+      try { supported = media.getSupportedConstraints?.(); } catch {}
+      evidence.supported = processingFlags(supported);
+      if (evidence.supported.echoCancellation !== true) {
+        fail("processingUnsupported", ticket, evidence);
+        return Promise.reject(new DOMException("Cannot require echoCancellation=false", "OverconstrainedError"));
+      }
+      Object.assign(constraints.audio, {
+        echoCancellation: { exact: false }, noiseSuppression: false, autoGainControl: false,
+      });
+      if (Array.isArray(original.advanced)) {
+        constraints.audio.advanced = original.advanced.map(entry => {
+          const clean = { ...entry };
+          for (const key of ["deviceId", ...processingKeys]) delete clean[key];
+          return clean;
+        });
+      }
+      evidence.requested = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+      devicePost("captureRequested", lease, ticket.id, evidence);
+    }
+    const captureError = (error) => {
+      const reason = ["NotAllowedError", "SecurityError"].includes(error?.name) ? "permission"
+        : raw && error?.name === "OverconstrainedError" ? "constraints"
+        : raw && error?.name === "NotFoundError" ? "unavailable" : "capture";
+      fail(reason, ticket, evidence);
+      throw error;
+    };
     let captured;
     try { captured = Reflect.apply(nativeCapture, this, [constraints, ...args.slice(1)]); }
-    catch (error) {
-      fail(["NotAllowedError", "SecurityError"].includes(error?.name) ? "permission" : "capture", ticket);
-      throw error;
-    }
+    catch (error) { return captureError(error); }
     return Promise.resolve(captured).then(stream => {
       const tracks = stream?.getAudioTracks?.() || [];
       if (ticket !== intent || ticket.epoch !== epoch || ticket.failed ||
-          (lease && (lease !== deviceLease || lease.revoked)) ||
-          !tracks.length || tracks.some(track => track.getSettings?.()?.deviceId !== selected)) {
+          (lease && (lease !== deviceLease || lease.revoked || lease.failed))) {
         stopStream(stream);
-        if (ticket === intent && ticket.epoch === epoch) fail("mismatch", ticket);
-        throw new DOMException("Selected microphone does not match", "NotReadableError");
+        if (raw && ticket !== intent) fail("ended", ticket, evidence);
+        throw new DOMException("Selected microphone does not match the active request", "NotReadableError");
+      }
+      const settings = tracks.map(track => {
+        try { return track.getSettings?.(); } catch { return undefined; }
+      });
+      const exactIdMatch = tracks.length > 0 && settings.every(value => value?.deviceId === selected);
+      let reason = exactIdMatch ? null : "mismatch";
+      if (raw) {
+        evidence.exactIdMatch = exactIdMatch;
+        evidence.live = tracks.length > 0 && tracks.every(track => track.readyState === "live");
+        evidence.muted = tracks.some(track => track.muted);
+        evidence.settings = Object.fromEntries(processingKeys.map(key => {
+          const values = settings.map(value => value?.[key]);
+          const enabled = values.includes(true) || (key === "echoCancellation"
+            && values.some(v => v === "all" || v === "remote-only"));
+          return [key, enabled ? true : values.length && values.every(v => v === false) ? false : null];
+        }));
+        if (!reason && !evidence.live) reason = "ended";
+        if (!reason && Object.values(evidence.settings).includes(true)) reason = "processingEnabled";
+        if (!reason && evidence.settings.echoCancellation !== false) reason = "processingUnverified";
+      }
+      if (reason) {
+        stopStream(stream);
+        fail(reason, ticket, evidence);
+        throw new DOMException("Selected microphone does not match the required capture settings", "NotReadableError");
       }
       registerTracks(stream, ticket.purpose);
       if (lease) {
@@ -236,24 +313,39 @@
           lease.tracks.add(track);
           track.addEventListener?.("ended", () => {
             lease.tracks.delete(track);
-            if (deviceLease === lease && !lease.revoked && !lease.tracks.size) devicePost("failed", lease, ticket.id);
+            if (deviceLease !== lease || lease.revoked || lease.failed) return;
+            if (raw) fail("ended", ticket, { ...evidence, live: false, muted: !!track.muted });
+            else if (!lease.tracks.size) devicePost("failed", lease, ticket.id);
+          }, { once: true });
+          if (raw) track.addEventListener?.("mute", () => {
+            if (deviceLease === lease && !lease.revoked && !lease.failed)
+              devicePost("muted", lease, ticket.id, { ...evidence, muted: true });
           }, { once: true });
         }
-        devicePost("captureVerified", lease, ticket.id);
+        devicePost("captureVerified", lease, ticket.id, raw ? evidence : null);
       }
       notify("captureVerified", "", ticket);
       return stream;
-    }, error => {
-      fail(["NotAllowedError", "SecurityError"].includes(error?.name) ? "permission" : "capture", ticket);
-      throw error;
-    });
+    }, captureError);
   };
 
-  window.__GPT_WRAPPER_MIC_ROUTE__ = {
-    async installDictationLease(id, label = null) {
+  const processingKeys = ["echoCancellation", "noiseSuppression", "autoGainControl"];
+  const processingFlags = (source) => Object.fromEntries(processingKeys.map(key =>
+    [key, typeof source?.[key] === "boolean" ? source[key] : null]));
+
+  const route = {
+    hasDictationLease: () => !!deviceLease,
+    async installDictationLease(id, label = null, token = null) {
+      if (MACOS && (!HOST_TOKEN || token !== HOST_TOKEN)) return;
       if (typeof id !== "string" || id.length !== 36 || deviceLease) return;
       if (label !== null && (typeof label !== "string" || !label || label.length > 128)) return;
-      const lease = { id, deviceId: null, revoked: false, tracks: new Set() };
+      const lease = { id, deviceId: null, revoked: false, failed: false, tracks: new Set() };
+      if (MACOS && !label) return;
+      if (MACOS && window.__GPT_WRAPPER_MIC_INVENTORY__?.accessPending?.()) {
+        devicePost("failed", lease, "", { reason: "busy" });
+        showError("busy");
+        return;
+      }
       deviceLease = lease;
       try {
         const devices = await media.enumerateDevices();
@@ -262,14 +354,26 @@
           (label !== null ? d.label === label :
             /^CABLE Output \(/.test(d.label) && d.label.includes("VB-Audio")));
         if (deviceLease !== lease || lease.revoked) return;
-        if (cables.length !== 1) throw new Error("cable_missing_or_ambiguous");
+        if (cables.length !== 1) {
+          const reason = cables.length ? "inventoryAmbiguous" : "inventoryMissing";
+          lease.failed = true;
+          devicePost("failed", lease, "", { reason });
+          showError("unavailable");
+          return;
+        }
         lease.deviceId = cables[0].deviceId;
         devicePost("applied", lease);
       } catch {
-        if (deviceLease === lease) { devicePost("failed", lease); showError("unavailable"); }
+        if (deviceLease === lease) {
+          lease.failed = true;
+          devicePost("failed", lease, "", { reason: "inventoryUnavailable" });
+          showError("unavailable");
+        }
       }
     },
-    revokeDictationLease: revokeDevice,
+    revokeDictationLease(id, token = null) {
+      if (!MACOS || token === HOST_TOKEN) revokeDevice(id);
+    },
     configure(next, nextEpoch) {
       if (!Number.isSafeInteger(nextEpoch) || nextEpoch < epoch ||
           !next || !["default", "device"].includes(next.mode) ||
@@ -319,6 +423,8 @@
     },
     showError,
   };
+  if (MACOS) Object.defineProperty(window, "__GPT_WRAPPER_MIC_ROUTE__", { value: Object.freeze(route) });
+  else window.__GPT_WRAPPER_MIC_ROUTE__ = route;
 
   // The shared choice came from another provider's origin, whose device IDs
   // are not valid here. Match the same physical device by its exact label in

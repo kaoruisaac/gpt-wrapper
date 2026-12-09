@@ -3,13 +3,15 @@
 #include <vector>
 #include <iostream>
 struct Event {
-  bool edge; uint32_t water, time; uint8_t state;
+  bool edge, baseline; uint32_t water, time; uint8_t state;
 };
 struct Fixture {
   RawButtons buttons;
   std::vector<Event> events;
   void sample(uint32_t t, uint8_t state) {
-    buttons.sample(t,state,[&](bool e,uint32_t w,uint32_t t,uint8_t s){events.push_back({e,w,t,s});});
+    buttons.sample(t, state, false, [&](bool edge, bool baseline, uint32_t water, uint32_t time, uint8_t state) {
+      events.push_back({edge, baseline, water, time, state});
+    });
   }
 };
 int main() {
@@ -48,7 +50,7 @@ int main() {
   // Reconnection reports true held state, without a fabricated released edge.
   // Host owns all-released arm; firmware has no gesture decision to replay.
   { Fixture f; f.sample(0,6); f.buttons.reset(); f.sample(10,6);
-    assert(!f.events.back().edge && f.events.back().water==0 && f.events.back().state==6);
+    assert(!f.events.back().edge && f.events.back().baseline && f.events.back().water==0 && f.events.back().state==6);
     f.sample(20,0); assert(f.events.back().edge && f.events.back().water==1); }
   std::cout << "ESP32 raw GPIO/debounce evidence: PASS\n";
 }

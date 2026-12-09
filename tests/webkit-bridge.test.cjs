@@ -74,6 +74,7 @@ function run(script, env) {
   assert.equal(inventory.sent.length, 1);
   assert.deepEqual(JSON.parse(inventory.sent[0]), {
     kind: "gpt-wrapper-microphone-inventory", requestId: "req-1",
+    counts: { raw: 1, missingIds: 0, pseudo: 0, unnamed: 0 }, permission: "unknown",
     devices: [{ deviceId: "mic-1", groupId: "g", label: "USB Mic" }],
   });
   // A tab pinned to ChatGPT that navigated to claude.ai never answers there.

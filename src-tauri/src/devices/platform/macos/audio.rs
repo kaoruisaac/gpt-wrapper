@@ -178,12 +178,15 @@ pub fn choose(devices: &[Info]) -> Result<Info, &'static str> {
 
 pub fn select(host: &cpal::Host) -> Result<Endpoint, &'static str> {
     let chosen = choose(&devices()?)?;
-    let mut outputs = host
-        .output_devices()
+    // HAL already checked both directions. CPAL output_devices() probes the
+    // formats of every endpoint, binding an AudioUnit even to unrelated devices.
+    // Resolve the non-default handle by name first; only BlackHole needs formats.
+    let mut matches = host
+        .devices()
         .map_err(|_| "enumeration_failed")?
         .filter(|d| d.name().is_ok_and(|n| n == chosen.name));
-    let device = outputs.next().ok_or("blackhole_output_unavailable")?;
-    if outputs.next().is_some() {
+    let device = matches.next().ok_or("blackhole_output_unavailable")?;
+    if matches.next().is_some() {
         return Err("blackhole_name_ambiguous");
     }
     Ok(Endpoint {
@@ -286,6 +289,16 @@ mod tests {
                 d.uid, d.name, d.virtual_transport, d.inputs, d.outputs
             );
         }
-        println!("blackhole={:?}", choose(&all).map(|d| d.uid));
+        let chosen = choose(&all);
+        if let Ok(chosen) = &chosen {
+            let selected =
+                select(&cpal::default_host()).expect("verified HAL output is enumerated by CPAL");
+            assert_eq!(selected.identity.as_deref(), Some(chosen.uid.as_str()));
+            assert_eq!(
+                selected.capture_label.as_deref(),
+                Some(chosen.name.as_str())
+            );
+        }
+        println!("blackhole={:?}", chosen.map(|d| d.uid));
     }
 }
