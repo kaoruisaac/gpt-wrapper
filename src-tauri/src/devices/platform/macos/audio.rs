@@ -22,10 +22,12 @@ pub struct Endpoint {
     pub device: cpal::Device,
     pub capture_label: Option<String>,
     pub identity: Option<String>,
+    pub object_id: AudioObjectID,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Info {
+    pub object_id: AudioObjectID,
     pub uid: String,
     pub name: String,
     pub virtual_transport: bool,
@@ -114,6 +116,7 @@ pub fn devices() -> Result<Vec<Info>, &'static str> {
     ids.into_iter()
         .map(|id| {
             Ok(Info {
+                object_id: id,
                 uid: string_property(id, kAudioDevicePropertyDeviceUID)
                     .ok_or("enumeration_failed")?,
                 name: string_property(id, kAudioObjectPropertyName).ok_or("enumeration_failed")?,
@@ -178,30 +181,41 @@ pub fn choose(devices: &[Info]) -> Result<Info, &'static str> {
 
 pub fn select(host: &cpal::Host) -> Result<Endpoint, &'static str> {
     let chosen = choose(&devices()?)?;
-    // HAL already checked both directions. CPAL output_devices() probes the
-    // formats of every endpoint, binding an AudioUnit even to unrelated devices.
-    // Resolve the non-default handle by name first; only BlackHole needs formats.
-    let mut matches = host
+    // Resolve the explicit device, avoiding output_devices() which probes
+    // unrelated endpoints. Check the live HAL object as well as its name.
+    let device = host
         .devices()
         .map_err(|_| "enumeration_failed")?
-        .filter(|d| d.name().is_ok_and(|n| n == chosen.name));
-    let device = matches.next().ok_or("blackhole_output_unavailable")?;
-    if matches.next().is_some() {
-        return Err("blackhole_name_ambiguous");
+        .find(|d| {
+            object_id(d) == chosen.object_id && d.name().is_ok_and(|name| name == chosen.name)
+        })
+        .ok_or("blackhole_output_unavailable")?;
+    if !alive(chosen.object_id) {
+        return Err("blackhole_output_unavailable");
     }
     Ok(Endpoint {
         device,
         capture_label: Some(chosen.name),
         identity: Some(chosen.uid),
+        object_id: chosen.object_id,
     })
 }
 
-pub fn matches_endpoint(all: &[Info], identity: &str, label: &str) -> bool {
-    choose(all).is_ok_and(|d| d.uid == identity && d.name == label)
+pub fn object_id(device: &cpal::Device) -> AudioObjectID {
+    let cpal::platform::DeviceInner::CoreAudio(device) = device.as_inner();
+    device.audio_object_id()
 }
 
-pub fn still_present(identity: &str, label: &str) -> bool {
-    devices().is_ok_and(|all| matches_endpoint(&all, identity, label))
+fn alive(id: AudioObjectID) -> bool {
+    u32_property(id, kAudioDevicePropertyDeviceIsAlive) == Some(1)
+}
+
+pub fn matches_endpoint(all: &[Info], identity: &str, label: &str, id: AudioObjectID) -> bool {
+    choose(all).is_ok_and(|d| d.uid == identity && d.name == label && d.object_id == id)
+}
+
+pub fn still_present(identity: &str, label: &str, id: AudioObjectID) -> bool {
+    alive(id) && devices().is_ok_and(|all| matches_endpoint(&all, identity, label, id))
 }
 
 #[cfg(test)]
@@ -209,6 +223,7 @@ mod tests {
     use super::*;
     fn info(uid: &str, name: &str, inputs: bool, outputs: bool) -> Info {
         Info {
+            object_id: 42,
             uid: uid.into(),
             name: name.into(),
             virtual_transport: true,
@@ -218,6 +233,7 @@ mod tests {
     }
     fn speaker() -> Info {
         Info {
+            object_id: 1,
             uid: "BuiltInSpeakerDevice".into(),
             name: "Mac mini Speakers".into(),
             virtual_transport: false,
@@ -257,25 +273,54 @@ mod tests {
     #[test]
     fn endpoint_identity_changes_revoke_audio() {
         let bh = info("BlackHole2ch_UID", "BlackHole 2ch", true, true);
-        assert!(matches_endpoint(&[bh.clone()], &bh.uid, &bh.name));
-        assert!(!matches_endpoint(&[], &bh.uid, &bh.name));
+        assert!(matches_endpoint(
+            &[bh.clone()],
+            &bh.uid,
+            &bh.name,
+            bh.object_id
+        ));
+        assert!(!matches_endpoint(&[], &bh.uid, &bh.name, bh.object_id));
+        let mut replacement = bh.clone();
+        replacement.object_id += 1;
+        assert!(!matches_endpoint(
+            &[replacement],
+            &bh.uid,
+            &bh.name,
+            bh.object_id
+        ));
         let mut changed = bh.clone();
         changed.name = "Renamed BlackHole".into();
-        assert!(!matches_endpoint(&[changed], &bh.uid, &bh.name));
+        assert!(!matches_endpoint(
+            &[changed],
+            &bh.uid,
+            &bh.name,
+            bh.object_id
+        ));
         let mut changed = bh.clone();
         changed.uid = "BlackHole16ch_UID".into();
-        assert!(!matches_endpoint(&[changed], &bh.uid, &bh.name));
+        assert!(!matches_endpoint(
+            &[changed],
+            &bh.uid,
+            &bh.name,
+            bh.object_id
+        ));
         assert!(!matches_endpoint(
             &[bh.clone(), bh.clone()],
             &bh.uid,
-            &bh.name
+            &bh.name,
+            bh.object_id
         ));
         let mut spoof = bh.clone();
         spoof.uid = "HardwareMic".into();
         assert_eq!(choose(&[spoof]).unwrap_err(), "blackhole_missing");
         let mut incomplete = bh.clone();
         incomplete.outputs = false;
-        assert!(!matches_endpoint(&[incomplete], &bh.uid, &bh.name));
+        assert!(!matches_endpoint(
+            &[incomplete],
+            &bh.uid,
+            &bh.name,
+            bh.object_id
+        ));
     }
     #[test]
     #[ignore = "Read-only native HAL probe; requires a macOS audio session"]

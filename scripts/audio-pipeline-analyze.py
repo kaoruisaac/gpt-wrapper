@@ -8,6 +8,7 @@ import argparse
 import array
 import json
 import math
+from statistics import median
 from pathlib import Path
 import struct
 import sys
@@ -106,15 +107,80 @@ def analyze_session(folder):
         metrics = analyze(samples, rate, channels)
         result["stages"][key] = dict(sampleRate=rate, channels=channels,
                                      complete=manifest[key]["complete"], analysis=metrics)
+    output = manifest["B"]
+    if "streamGeneration" in output:
+        result["outputStreamGeneration"] = output["streamGeneration"]
+    if "nativeStop" in manifest["C"]["capture"]:
+        result["inputNativeStop"] = manifest["C"]["capture"]["nativeStop"]
+    if "analysis" in result["stages"]["B"]:
+        stage = result["stages"]["B"]
+        seconds = (manifest["pttEndUs"] - manifest["pttStartUs"]) / 1_000_000
+        gaps = [
+            right["timeUs"] - left["timeUs"]
+            for left, right in zip(output["blocks"], output["blocks"][1:])
+        ]
+        stage["pttSeconds"] = seconds
+        stage["samplesPerPttWindow"] = (
+            stage["analysis"]["samples"] / (seconds * stage["sampleRate"] * stage["channels"])
+            if seconds > 0 else None
+        )
+        stage["callbackGapUsMedian"] = median(gaps) if gaps else None
+        stage["callbackGapsUnder2ms"] = sum(gap < 2000 for gap in gaps)
     return result
+
+
+def analyze_lifecycle(path):
+    opened = []
+    stopped = []
+    pending = None
+    conflicts = []
+    failures = []
+    snapshots = []
+    rechecks = []
+    with path.open() as log:
+        for line in log:
+            _, marker, payload = line.partition("[gptw-audio] ")
+            if not marker or not payload.lstrip().startswith("{"):
+                continue
+            record = json.loads(payload)
+            name, data = record["event"], record["data"]
+            gen = data.get("generation")
+            if gen is not None and name == "bridgeStreamOpenAttempt":
+                if pending is not None:
+                    conflicts.append(dict(previousGeneration=pending, openAttempt=gen))
+                pending = gen
+            elif gen is not None and name == "bridgeStreamOpened":
+                opened.append(data)
+            elif gen is not None and name == "bridgeStreamStopped":
+                stopped.append(data)
+                if gen == pending and data.get("stopResult") == "paused_and_disposed":
+                    pending = None
+            elif name == "bridgeStreamOpenFailed":
+                failures.append(data)
+                # A failed build never acquired an owner. A failed start still
+                # requires the corresponding successful native retirement.
+                if gen is not None and gen == pending and data.get("reason") == "output_open_failed":
+                    pending = None
+            elif name == "bridgeStreamRetireFailed":
+                failures.append(data)
+            elif name == "bridgeStreamMetrics":
+                snapshots.append(data)
+            elif name == "bridgeRecheck":
+                rechecks.append(data)
+    return dict(opened=opened, stopped=stopped, lastGenerationAwaitingStop=pending,
+                orderingConflicts=conflicts, failures=failures, metrics=snapshots, rechecks=rechecks)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
+    parser.add_argument("--operator-log", type=Path)
     args = parser.parse_args()
     try:
-        print(json.dumps(analyze_session(args.folder), indent=2, allow_nan=False))
+        result = analyze_session(args.folder)
+        if args.operator_log is not None:
+            result["outputLifecycle"] = analyze_lifecycle(args.operator_log)
+        print(json.dumps(result, indent=2, allow_nan=False))
     except (OSError, ValueError, KeyError, struct.error) as error:
         parser.exit(1, f"Audio diagnostic analysis failed: {error}\n")
 

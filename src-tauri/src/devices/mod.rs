@@ -159,6 +159,8 @@ struct Wizard {
 pub struct Devices {
     engine: Arc<Mutex<Engine>>,
     stop: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
+    audio_worker: Mutex<Option<thread::JoinHandle<()>>>,
     pub(crate) host: Arc<Mutex<host::HostState>>,
     indicator: Arc<Mutex<crate::esp32_indicator::Cache>>,
 }
@@ -235,7 +237,10 @@ impl Devices {
         host.lock().map_err(|_| "host_lock")?.runtime.selected = store.data.selected.clone();
         let bridge = host.lock().map_err(|_| "host_lock")?.bridge.clone();
         workstation::start(stop.clone());
+        #[cfg(windows)]
         audio::start(bridge, stop.clone());
+        #[cfg(target_os = "macos")]
+        let audio_worker = Mutex::new(Some(audio::start(bridge, stop.clone())));
         host::start(host.clone(), stop.clone(), app.clone());
         let indicator = Arc::new(Mutex::new(crate::esp32_indicator::Cache::default()));
         let notice_indicator = indicator.clone();
@@ -323,6 +328,8 @@ impl Devices {
         Ok(Self {
             engine,
             stop,
+            #[cfg(target_os = "macos")]
+            audio_worker,
             host,
             indicator,
         })
@@ -335,6 +342,12 @@ impl Devices {
             runtime::close_bridge(&h.bridge);
         }
         self.stop.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        if let Some(worker) = self.audio_worker.lock().ok().and_then(|mut w| w.take()) {
+            if worker.join().is_err() {
+                eprintln!("[esp32-audio] output worker panicked during shutdown");
+            }
+        }
         if let Ok(mut e) = self.engine.try_lock() {
             e.link = None;
             e.host.lock().ok().map(|mut h| h.records.clear());
@@ -640,10 +653,7 @@ impl Engine {
                 let mut h = self.host.lock().map_err(|_| "host_lock")?;
                 h.runtime.invalidate += 1;
                 let mut b = h.bridge.lock().map_err(|_| "audio_lock")?;
-                b.close();
-                b.status = "Starting".into();
-                b.route_label = None;
-                b.recheck = true;
+                b.request_recheck(a.args["automatic"].as_bool() == Some(true));
             }
             "retry_receiver" => {
                 self.host.lock().map_err(|_| "host_lock")?.retry = true;

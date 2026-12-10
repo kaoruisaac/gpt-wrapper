@@ -1,6 +1,6 @@
 [package]
 name = "gpt-wrapper"
-version = "0.0.16"
+version = "0.0.17"
 description = "Tauri wrapper for push-to-talk ChatGPT Web dictation"
 edition = "2021"
 
@@ -19,7 +19,6 @@ uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-cpal = "0.15.3"
 sha2 = "0.10"
 hmac = "0.12"
 aes = "0.8"
@@ -32,6 +31,7 @@ aes-gcm = "0.10.3"
 hkdf = "0.12"
 
 [target.'cfg(windows)'.dependencies]
+cpal = "=0.15.3"
 webview2-com = "0.39.1"
 windows-future = "0.3.2"
 
@@ -61,6 +61,7 @@ features = [
 # macOS native adapter: WKWebView bridge/navigation/input and AppKit windows.
 # Versions match the objc2 stack already used by tao/wry/muda.
 [target.'cfg(target_os = "macos")'.dependencies]
+cpal_macos = { package = "cpal", version = "=0.15.3", path = "vendor/cpal" }
 core-foundation = "0.10"
 coreaudio-sys = "0.2.16"
 btleplug = { version = "=0.13.5", path = "vendor/btleplug" }

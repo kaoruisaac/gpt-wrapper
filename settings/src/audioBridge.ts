@@ -15,6 +15,7 @@ export function audioBridgeView(metadata?: AudioBridge, pending = false, failed 
   let hint = "請重新檢查；若問題持續，依官方說明確認驅動程式與音訊裝置。";
   if (reason?.includes("ambiguous")) hint = "偵測到重複或無法唯一辨識的端點，請確認只保留可唯一辨識的虛擬音訊裝置後重新檢查。";
   else if (reason?.includes("missing") || reason?.includes("incomplete") || reason?.includes("unavailable") && !reason.includes("48khz")) hint = "虛擬音訊端點不完整，請依官方說明檢查驅動安裝並確認輸入與輸出端點，再重新檢查。";
+  else if (reason === "native_retire_failed") hint = "舊音訊串流未能停止或釋放，ESP32 聽寫已停用。請重新檢查，若仍失敗請重新啟動應用程式。";
   else if (reason === "endpoint_changed") hint = "音訊裝置已移除或變更，ESP32 聽寫已停用；確認裝置後重新檢查。";
   else if (reason?.includes("format") || reason === "48khz_unavailable") hint = "無法使用所需的 48 kHz 音訊格式，請確認虛擬裝置支援的格式後重新檢查。";
   else if (reason?.includes("callback") || reason?.includes("output_")) hint = "音訊輸出未正常運作，請確認裝置可用後重新檢查，必要時重新啟動應用程式。";

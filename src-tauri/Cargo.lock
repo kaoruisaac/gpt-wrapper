@@ -731,6 +731,15 @@ dependencies = [
 [[package]]
 name = "coreaudio-rs"
 version = "0.11.3"
+dependencies = [
+ "bitflags 1.3.2",
+ "core-foundation-sys",
+ "coreaudio-sys",
+]
+
+[[package]]
+name = "coreaudio-rs"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "321077172d79c662f64f5071a03120748d5bb652f5231570141be24cfcd2bace"
 dependencies = [
@@ -751,12 +760,33 @@ dependencies = [
 [[package]]
 name = "cpal"
 version = "0.15.3"
+dependencies = [
+ "alsa",
+ "core-foundation-sys",
+ "coreaudio-rs 0.11.3",
+ "dasp_sample",
+ "jni 0.21.1",
+ "js-sys",
+ "libc",
+ "mach2",
+ "ndk 0.8.0",
+ "ndk-context",
+ "oboe",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "windows 0.54.0",
+]
+
+[[package]]
+name = "cpal"
+version = "0.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "873dab07c8f743075e57f524c583985fbaf745602acbe916a01539364369a779"
 dependencies = [
  "alsa",
  "core-foundation-sys",
- "coreaudio-rs",
+ "coreaudio-rs 0.11.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "dasp_sample",
  "jni 0.21.1",
  "js-sys",
@@ -1732,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "gpt-wrapper"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1740,7 +1770,8 @@ dependencies = [
  "btleplug",
  "core-foundation",
  "coreaudio-sys",
- "cpal",
+ "cpal 0.15.3",
+ "cpal 0.15.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "ctr",
  "futures-util",
  "hkdf",

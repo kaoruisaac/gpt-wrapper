@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+extern crate cpal_macos as cpal;
+
 mod audio_bridge;
 mod audio_diagnostics;
 mod esp32_indicator;

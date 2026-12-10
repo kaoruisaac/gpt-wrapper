@@ -2,22 +2,28 @@
 use super::{control::Replay, ima_adpcm, store::Transport, wire::unhex};
 use crate::audio_diagnostics as diagnostics;
 use aes_gcm::{aead::AeadInPlace, Aes256Gcm, KeyInit, Nonce, Tag};
+use cpal::traits::DeviceTrait;
 #[cfg(windows)]
-use cpal::traits::HostTrait;
-use cpal::traits::{DeviceTrait, StreamTrait};
+use cpal::traits::{HostTrait, StreamTrait};
 use hkdf::Hkdf;
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    thread,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
+use std::{sync::atomic::AtomicBool, thread};
 use zeroize::{Zeroize, Zeroizing};
+
+#[cfg(target_os = "macos")]
+mod macos_stream;
+#[cfg(target_os = "macos")]
+pub(super) use macos_stream::{start, stop_and_release, RETIRE_ATTEMPTS, RETIRE_INTERVAL};
 
 const HEADER: usize = 32;
 const TAG: usize = 16;
@@ -187,6 +193,12 @@ pub struct Bridge {
     pub status: String,
     pub route_label: Option<String>,
     pub recheck: bool,
+    #[cfg(target_os = "macos")]
+    force_recheck: bool,
+    #[cfg(target_os = "macos")]
+    checking_recheck: bool,
+    #[cfg(target_os = "macos")]
+    generation: Option<Arc<macos_stream::Generation>>,
     pub token: String,
     pub segment: u32,
     pub gate: bool,
@@ -220,6 +232,12 @@ impl Default for Bridge {
             status: "Starting".into(),
             route_label: None,
             recheck: false,
+            #[cfg(target_os = "macos")]
+            force_recheck: false,
+            #[cfg(target_os = "macos")]
+            checking_recheck: false,
+            #[cfg(target_os = "macos")]
+            generation: None,
             token: String::new(),
             segment: 0,
             gate: false,
@@ -264,7 +282,25 @@ impl Bridge {
             "pcmStalled": self.audio_stalled(),
         })
     }
+    pub(super) fn request_recheck(&mut self, automatic: bool) {
+        self.close();
+        #[cfg(target_os = "macos")]
+        {
+            self.force_recheck |= !automatic;
+        }
+        #[cfg(windows)]
+        {
+            let _ = automatic;
+            self.status = "Starting".into();
+            self.route_label = None;
+        }
+        self.recheck = true;
+    }
     pub fn ready(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.checking_recheck || self.generation.as_ref().is_some_and(|g| !g.active()) {
+            return false;
+        }
         !self.recheck
             && self.status == "Ready"
             && self.callback_at.elapsed() < Duration::from_millis(500)
@@ -458,6 +494,90 @@ impl Bridge {
         self.samples.pop_front().unwrap_or(0.)
     }
 }
+struct BridgeLog {
+    logged: Instant,
+    last_valid: u64,
+    last_status: String,
+}
+
+impl BridgeLog {
+    fn new() -> Self {
+        Self {
+            logged: Instant::now(),
+            last_valid: 0,
+            last_status: String::new(),
+        }
+    }
+
+    fn tick(&mut self, shared: &Mutex<Bridge>, elapsed: Duration) {
+        if diagnostics::enabled() {
+            let (finished, change) = shared
+                .lock()
+                .ok()
+                .map(|mut b| {
+                    let finished = b
+                        .ble_completed
+                        .take()
+                        .map(|stats| (stats, std::mem::take(&mut b.ble_summary_overwrites)));
+                    let change = if self.last_status == b.status {
+                        None
+                    } else {
+                        self.last_status.clone_from(&b.status);
+                        Some(json!({"status": b.status, "elapsedMs": elapsed.as_millis(),
+                        "bridge": b.diagnostic_summary()}))
+                    };
+                    (finished, change)
+                })
+                .unwrap_or_default();
+            if let Some((stats, overwritten)) = finished {
+                stats.log("end", stats.underruns, stats.lock_misses, overwritten);
+            }
+            if let Some(change) = change {
+                diagnostics::log("bridgeState", change);
+            }
+        }
+        if self.logged.elapsed() >= Duration::from_secs(10) {
+            self.logged = Instant::now();
+            if diagnostics::enabled() {
+                let active = shared.lock().ok().and_then(|b| {
+                    Some((
+                        b.ble_segment?,
+                        b.underruns,
+                        CALLBACK_LOCK_MISSES.load(Ordering::Relaxed),
+                    ))
+                });
+                if let Some((stats, underruns, lock_misses)) = active {
+                    stats.log(
+                        "active",
+                        underruns - stats.underruns,
+                        lock_misses - stats.lock_misses,
+                        0,
+                    );
+                }
+            }
+            let summary = shared.lock().ok().and_then(|b| {
+                if b.valid == self.last_valid { return None; }
+                self.last_valid = b.valid;
+                if diagnostics::enabled() {
+                    Some(b.diagnostic_summary())
+                } else {
+                    #[cfg(windows)]
+                    {
+                        let rms = if b.sample_count > 0 { (b.square_sum / b.sample_count as f64).sqrt() } else { 0. };
+                        eprintln!("[esp32-audio] valid={} rejected={} underruns={} max_queue={} peak={:.4} rms={:.4} limiter={:.4}",
+                            b.valid, b.rejected, b.underruns, b.max_queue, b.peak, rms, b.limiter);
+                    }
+                    None
+                }
+            });
+            if let Some(summary) = summary {
+                diagnostics::log("bridgeAudio", summary);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn start(shared: Arc<Mutex<Bridge>>, stop: Arc<AtomicBool>) {
     thread::spawn(move || {
         let pipeline = super::audio_pipeline::launch(stop.clone());
@@ -465,12 +585,9 @@ pub fn start(shared: Arc<Mutex<Bridge>>, stop: Arc<AtomicBool>) {
             b.pipeline = pipeline;
         }
         let mut stream: Option<(cpal::Stream, Option<String>)> = None;
-        let mut checked = Instant::now();
         let mut opened = Instant::now();
         let mut retry = true;
-        let mut logged = Instant::now();
-        let mut last_valid = 0;
-        let mut last_status = String::new();
+        let mut log = BridgeLog::new();
         while !stop.load(Ordering::SeqCst) {
             if let Ok(mut b) = shared.lock() {
                 retry |= std::mem::take(&mut b.recheck);
@@ -496,25 +613,6 @@ pub fn start(shared: Arc<Mutex<Bridge>>, stop: Arc<AtomicBool>) {
                     }
                 }
             }
-            if checked.elapsed() >= Duration::from_secs(1) {
-                checked = Instant::now();
-                #[cfg(target_os = "macos")]
-                if stream.as_ref().is_some_and(|(_, identity)| {
-                    identity.as_deref().is_some_and(|id| {
-                        let label = shared.lock().ok().and_then(|b| b.route_label.clone());
-                        label
-                            .as_deref()
-                            .is_none_or(|label| !super::macos_audio::still_present(id, label))
-                    })
-                }) {
-                    stream = None;
-                    if let Ok(mut b) = shared.lock() {
-                        b.close();
-                        b.route_label = None;
-                        b.status = "Unavailable: endpoint_changed".into();
-                    }
-                }
-            }
             if stream.is_some() {
                 if let Ok(mut b) = shared.lock() {
                     if (b.status == "Ready" && b.callback_at.elapsed() > Duration::from_millis(500))
@@ -525,64 +623,7 @@ pub fn start(shared: Arc<Mutex<Bridge>>, stop: Arc<AtomicBool>) {
                     }
                 }
             }
-            if diagnostics::enabled() {
-                let (finished, change) = shared.lock().ok().map(|mut b| {
-                    let finished = b.ble_completed.take()
-                        .map(|stats| (stats, std::mem::take(&mut b.ble_summary_overwrites)));
-                    let change = if last_status == b.status {
-                        None
-                    } else {
-                        last_status.clone_from(&b.status);
-                        Some(json!({"status": b.status, "elapsedMs": opened.elapsed().as_millis(),
-                            "bridge": b.diagnostic_summary()}))
-                    };
-                    (finished, change)
-                }).unwrap_or_default();
-                if let Some((stats, overwritten)) = finished {
-                    stats.log("end", stats.underruns, stats.lock_misses, overwritten);
-                }
-                if let Some(change) = change {
-                    diagnostics::log("bridgeState", change);
-                }
-            }
-            if logged.elapsed() >= Duration::from_secs(10) {
-                logged = Instant::now();
-                if diagnostics::enabled() {
-                    let active = shared.lock().ok().and_then(|b| {
-                        Some((
-                            b.ble_segment?,
-                            b.underruns,
-                            CALLBACK_LOCK_MISSES.load(Ordering::Relaxed),
-                        ))
-                    });
-                    if let Some((stats, underruns, lock_misses)) = active {
-                        stats.log(
-                            "active",
-                            underruns - stats.underruns,
-                            lock_misses - stats.lock_misses,
-                            0,
-                        );
-                    }
-                }
-                let summary = shared.lock().ok().and_then(|b| {
-                    if b.valid == last_valid { return None; }
-                    last_valid = b.valid;
-                    if diagnostics::enabled() {
-                        Some(b.diagnostic_summary())
-                    } else {
-                        #[cfg(windows)]
-                        {
-                            let rms = if b.sample_count > 0 { (b.square_sum / b.sample_count as f64).sqrt() } else { 0. };
-                            eprintln!("[esp32-audio] valid={} rejected={} underruns={} max_queue={} peak={:.4} rms={:.4} limiter={:.4}",
-                                b.valid, b.rejected, b.underruns, b.max_queue, b.peak, rms, b.limiter);
-                        }
-                        None
-                    }
-                });
-                if let Some(summary) = summary {
-                    diagnostics::log("bridgeAudio", summary);
-                }
-            }
+            log.tick(&shared, opened.elapsed());
             thread::sleep(Duration::from_millis(50));
         }
         if let Ok(mut b) = shared.lock() {
@@ -612,7 +653,8 @@ fn validate_cable_counts(outputs: usize, inputs: usize) -> Result<(), &'static s
     }
 }
 
-// Same rendering path used by the native callback and synthetic lock-miss tests.
+// WASAPI keeps the existing callback lifecycle. Both backends use render_ready.
+#[cfg(any(windows, test))]
 fn render_output<T: cpal::SizedSample + cpal::FromSample<f32>>(
     out: &mut [T],
     channels: usize,
@@ -620,10 +662,7 @@ fn render_output<T: cpal::SizedSample + cpal::FromSample<f32>>(
     log_lock_misses: bool,
     track: bool,
 ) -> u64 {
-    for s in out.iter_mut() {
-        *s = T::from_sample(0.);
-    }
-    let mut capture_flags = 0;
+    out.fill(T::from_sample(0.));
     if let Ok(mut b) = shared.try_lock() {
         b.callback_at = Instant::now();
         if b.status == "Starting" {
@@ -631,68 +670,53 @@ fn render_output<T: cpal::SizedSample + cpal::FromSample<f32>>(
         }
         if b.status != "Ready" {
             b.close();
-            return capture_flags;
+            return 0;
         }
-        if b.gate
-            && (b.os_epoch != super::workstation::generation() || !super::workstation::ready())
-        {
-            b.close();
-            return capture_flags;
-        }
-        if b.gate {
-            b.rendered_frames += (out.len() / channels) as u64;
-        }
-        if track && b.expected.is_none() {
-            capture_flags |= 2;
-        }
-        if track
-            && (!b.gate
-                || b.control_seen.elapsed() > Duration::from_secs(2)
-                || b.last_audio.elapsed() > Duration::from_millis(300))
-        {
-            capture_flags |= 4;
-        }
-        for frame in out.chunks_mut(channels) {
-            let v = b.next();
-            for sample in frame {
-                *sample = T::from_sample(v);
-            }
-        }
+        render_ready(out, channels, &mut b, track)
     } else {
-        capture_flags |= 1;
         if log_lock_misses {
             CALLBACK_LOCK_MISSES.fetch_add(1, Ordering::Relaxed);
+        }
+        1
+    }
+}
+
+fn render_ready<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    out: &mut [T],
+    channels: usize,
+    b: &mut Bridge,
+    track: bool,
+) -> u64 {
+    let mut capture_flags = 0;
+    if b.gate && (b.os_epoch != super::workstation::generation() || !super::workstation::ready()) {
+        b.close();
+        return capture_flags;
+    }
+    if b.gate {
+        b.rendered_frames += (out.len() / channels) as u64;
+    }
+    if track && b.expected.is_none() {
+        capture_flags |= 2;
+    }
+    if track
+        && (!b.gate
+            || b.control_seen.elapsed() > Duration::from_secs(2)
+            || b.last_audio.elapsed() > Duration::from_millis(300))
+    {
+        capture_flags |= 4;
+    }
+    for frame in out.chunks_mut(channels) {
+        let v = b.next();
+        for sample in frame {
+            *sample = T::from_sample(v);
         }
     }
     capture_flags
 }
 
-fn open(shared: Arc<Mutex<Bridge>>) -> Result<(cpal::Stream, Option<String>), &'static str> {
-    let host = cpal::default_host();
-    #[cfg(windows)]
-    let (device, capture_label, identity) = {
-        let mut outputs = Vec::new();
-        for d in host.output_devices().map_err(|_| "enumeration_failed")? {
-            let name = d.name().map_err(|_| "enumeration_failed")?;
-            if cable_device(&name, "Input") {
-                outputs.push(d);
-            }
-        }
-        let mut inputs = 0;
-        for d in host.input_devices().map_err(|_| "enumeration_failed")? {
-            let name = d.name().map_err(|_| "enumeration_failed")?;
-            if cable_device(&name, "Output") {
-                inputs += 1;
-            }
-        }
-        validate_cable_counts(outputs.len(), inputs)?;
-        (outputs.remove(0), None::<String>, None::<String>)
-    };
-    #[cfg(target_os = "macos")]
-    let (device, capture_label, identity) = {
-        let endpoint = super::macos_audio::select(&host)?;
-        (endpoint.device, endpoint.capture_label, endpoint.identity)
-    };
+fn output_config(
+    device: &cpal::Device,
+) -> Result<(cpal::StreamConfig, cpal::SampleFormat), &'static str> {
     let supported = device
         .supported_output_configs()
         .map_err(|_| "format_failed")?
@@ -712,6 +736,31 @@ fn open(shared: Arc<Mutex<Bridge>>) -> Result<(cpal::Stream, Option<String>), &'
     // The native host chooses its supported block size. DSP is always 960
     // samples per 20ms, regardless of callback slicing by the driver.
     config.buffer_size = cpal::BufferSize::Default;
+    Ok((config, format))
+}
+
+#[cfg(windows)]
+fn open(shared: Arc<Mutex<Bridge>>) -> Result<(cpal::Stream, Option<String>), &'static str> {
+    let host = cpal::default_host();
+    let (device, capture_label, identity) = {
+        let mut outputs = Vec::new();
+        for d in host.output_devices().map_err(|_| "enumeration_failed")? {
+            let name = d.name().map_err(|_| "enumeration_failed")?;
+            if cable_device(&name, "Input") {
+                outputs.push(d);
+            }
+        }
+        let mut inputs = 0;
+        for d in host.input_devices().map_err(|_| "enumeration_failed")? {
+            let name = d.name().map_err(|_| "enumeration_failed")?;
+            if cable_device(&name, "Output") {
+                inputs += 1;
+            }
+        }
+        validate_cable_counts(outputs.len(), inputs)?;
+        (outputs.remove(0), None::<String>, None::<String>)
+    };
+    let (config, format) = output_config(&device)?;
     let channels = config.channels as usize;
     fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
         device: &cpal::Device,

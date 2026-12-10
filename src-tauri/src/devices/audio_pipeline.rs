@@ -1,8 +1,11 @@
 //! Explicit, one-shot PCM diagnostics. Never enabled by metadata diagnostics.
 //! Each ring has exactly one producer and one consumer. Sample slots are atomic
 //! too: no unsafe aliasing, mutex, allocation, logging or I/O in either callback.
+#[cfg(target_os = "macos")]
 use cpal::traits::{DeviceTrait, StreamTrait};
 use serde_json::{json, Value};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicBool;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Write},
@@ -133,6 +136,7 @@ struct Output {
     format: String,
     uid: Option<String>,
     name: Option<String>,
+    generation: Option<u64>,
 }
 pub(super) struct Session {
     origin: Instant,
@@ -153,6 +157,8 @@ pub(super) struct Session {
     b: Ring,
     c: Ring,
     output: Mutex<Output>,
+    #[cfg(target_os = "macos")]
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 impl Session {
     fn new() -> Arc<Self> {
@@ -175,6 +181,8 @@ impl Session {
             b: Ring::new(),
             c: Ring::new(),
             output: Mutex::new(Output::default()),
+            #[cfg(target_os = "macos")]
+            worker: Mutex::new(None),
         })
     }
     fn us(&self) -> u64 {
@@ -257,6 +265,7 @@ impl Session {
     {
         self.capture_to(&self.b, out.len(), 0, flags, |i| out[i].to_sample::<f32>());
     }
+    #[cfg(any(windows, test))]
     pub fn output(
         &self,
         rate: u32,
@@ -264,6 +273,18 @@ impl Session {
         format: String,
         uid: Option<String>,
         name: Option<String>,
+    ) {
+        self.output_generation(rate, channels, format, uid, name, None);
+    }
+
+    pub fn output_generation(
+        &self,
+        rate: u32,
+        channels: u16,
+        format: String,
+        uid: Option<String>,
+        name: Option<String>,
+        generation: Option<u64>,
     ) {
         if self.state.load(Ordering::Acquire) != 0 {
             return;
@@ -275,7 +296,16 @@ impl Session {
                 format,
                 uid,
                 name,
+                generation,
             };
+        }
+    }
+    #[cfg(target_os = "macos")]
+    pub fn join_worker(&self) {
+        if let Some(worker) = self.worker.lock().ok().and_then(|mut worker| worker.take()) {
+            if worker.join().is_err() {
+                eprintln!("[audio-pipeline] diagnostic worker panicked during shutdown");
+            }
         }
     }
 }
@@ -457,7 +487,7 @@ fn launch_configured(
         "[audio-pipeline] READY next eligible PTT; mode={mode}; output={}",
         path.display()
     );
-    thread::spawn(move || {
+    let worker_thread = thread::spawn(move || {
         if let Err(e) = worker(&s, stop, &mode, &path) {
             eprintln!(
                 "[audio-pipeline] FAILED output={} error={e}",
@@ -473,6 +503,12 @@ fn launch_configured(
             }
         }
     });
+    #[cfg(target_os = "macos")]
+    if let Ok(mut worker) = session.worker.lock() {
+        *worker = Some(worker_thread);
+    }
+    #[cfg(not(target_os = "macos"))]
+    drop(worker_thread);
     Some(session)
 }
 fn worker(
@@ -484,6 +520,7 @@ fn worker(
     let mut a = Stage::default();
     let mut b = Stage::default();
     let mut c = Stage::default();
+    #[cfg(target_os = "macos")]
     let mut input = None;
     let mut c_info = json!({"status": "unavailable", "reason": if mode == "ab" {"ab_only"} else {"not_started"}});
     let mut attempted = false;
@@ -495,16 +532,32 @@ fn worker(
                 s.segment.load(Ordering::Relaxed)
             );
             if mode == "abc" {
+                #[cfg(target_os = "macos")]
                 match capture(s.clone()) {
                     Ok((stream, info)) => {
-                        input = Some(stream);
                         c_info = info;
+                        if c_info["status"] != "available" {
+                            retire_input(stream, &mut c_info);
+                        } else {
+                            input = Some(stream);
+                        }
                     }
                     Err(reason) => {
                         c_info = json!({"status": "unavailable", "reason": reason});
                     }
                 }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    c_info = json!({"status": "unavailable", "reason": "C is macOS only"});
+                }
             }
+        }
+        #[cfg(target_os = "macos")]
+        if input
+            .as_ref()
+            .is_some_and(|capture| capture.failed.load(Ordering::Acquire))
+        {
+            s.finish(5);
         }
         s.a.drain(&mut a);
         s.b.drain(&mut b);
@@ -548,7 +601,10 @@ fn worker(
         }
         thread::sleep(Duration::from_millis(10));
     }
-    drop(input);
+    #[cfg(target_os = "macos")]
+    if let Some(stream) = input {
+        retire_input(stream, &mut c_info);
+    }
     // Quiesce callbacks already in flight, then drain published blocks. No rearm.
     let deadline = Instant::now() + Duration::from_millis(500);
     while s.writers.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
@@ -562,7 +618,9 @@ fn worker(
         if c_info.get("sampleRate").is_some() {
             c_info["status"] = json!("error");
         }
-        c_info["reason"] = json!("native_input_callback_error");
+        if c_info["nativeStop"]["status"] != "failed" {
+            c_info["reason"] = json!("native_input_callback_error");
+        }
     }
     let (decoded, sequence) = reconstruct(&a);
     for packet in &mut a.events {
@@ -610,14 +668,14 @@ fn worker(
         "clock": "Instant monotonic microseconds relative to session ready; timestamps are host tap times (B after rendering, C at receipt), not hardware presentation timestamps",
         "relativeDurations": relative_durations(&decoded, &b.samples, rate, channels, &c, &c_info),
         "pttStartUs": s.start_us.load(Ordering::Relaxed), "pttEndUs": s.end_us.load(Ordering::Relaxed),
-        "termination": match s.reason.load(Ordering::Relaxed) {1 => "bridge_closed_or_gate_revoked", 2 => "duration_limit", 3 => "worker_stopped", 4 => "arming_expired", 5 => "native_input_callback_error", 6 => "workstation_or_control_freshness_revoked", _ => "unknown"},
+        "termination": match s.reason.load(Ordering::Relaxed) {1 => "bridge_closed_or_gate_revoked", 2 => "duration_limit", 3 => "worker_stopped", 4 => "arming_expired", 5 => "native_input_callback_error", 6 => "workstation_or_control_freshness_revoked", 7 => "output_generation_retired", _ => "unknown"},
         "limits": {"durationSeconds":30,"armingSeconds":120,"ringBlocks":SLOTS,"blockSamples":BLOCK,"stageSampleLimit":SAMPLE_LIMIT,"stageEventLimit":EVENT_LIMIT},
         "A": {"sampleRate":16000,"channels":1,"sourceFormat":"authenticated decoded normalized f32 from PCM16 or IMA ADPCM", "wavFormat":"IEEE float32", "analysis":analysis(&decoded,16000,1),"sequence":sequence,"queue":s.a.stats(),"discardedSamples":a.discarded,"complete":complete(&s.a,&a) && sequence["sequenceBoundExcluded"] == 0,"packets":a.events},
-        "B": {"sampleRate":if o.rate == 0 {None} else {Some(rate)},"channels":if o.channels == 0 {None} else {Some(channels)},"sourceFormat":o.format,"wavFormat":"IEEE float32 normalized after actual output conversion", "deviceUid":o.uid,"deviceName":o.name,"analysis":analysis(&b.samples,rate,channels),"queue":s.b.stats(),"discardedSamples":b.discarded,"complete":complete(&s.b,&b),"blocks":b.events},
+        "B": {"sampleRate":if o.rate == 0 {None} else {Some(rate)},"channels":if o.channels == 0 {None} else {Some(channels)},"sourceFormat":o.format,"wavFormat":"IEEE float32 normalized after actual output conversion", "deviceUid":o.uid,"deviceName":o.name,"streamGeneration":o.generation,"analysis":analysis(&b.samples,rate,channels),"queue":s.b.stats(),"discardedSamples":b.discarded,"complete":complete(&s.b,&b),"blocks":b.events},
         "C": {"capture":c_info,"queue":s.c.stats(),"discardedSamples":c.discarded,"complete":c_info["status"] == "available" && complete(&s.c,&c),"blocks":c.events},
         "segmentCounters": {"decodeOrReplayRejected":s.rejected.load(Ordering::Relaxed),"jitterResets":s.resets.load(Ordering::Relaxed),"underrunPackets":s.underruns.load(Ordering::Relaxed),"renderedBlocks": block_counts(&s.b,rate,channels),"jitterQueueHighWaterPackets":s.queue_high.load(Ordering::Relaxed),"transportInboxDrops":"unavailable per segment; existing rx_stats retained"},
         "blockFlags": {"A":"bit0 ADPCM (otherwise PCM16), bit1 late", "B":"bit0 lock miss, bit1 startup buffering, bit2 production gate/stale silence; underruns counted separately"},
-        "limitations": ["A gaps are reconstructed zeros between observed sequences only; overflow can resemble loss; upstream inbox and replay losses cannot be isolated", "B/C overflow omits samples; use block offsets/times, never infer packet loss from relative duration alone", "C starts asynchronously after PTT; added input stream may change CoreAudio behavior; compare AB-only", "Gate close/cancel and endpoint failures share bridge_closed termination; no unrelated post-close tail retained", "No hardware clock alignment or automatic root cause claim"]});
+        "limitations": ["A gaps are reconstructed zeros between observed sequences only; overflow can resemble loss; upstream inbox and replay losses cannot be isolated", "B/C overflow omits samples; use block offsets/times, never infer packet loss from relative duration alone", "C starts asynchronously after PTT; added input stream may change CoreAudio behavior; compare AB-only", "Gate close/cancel or stream retirement ends capture; no unrelated post-close tail retained", "No hardware clock alignment or automatic root cause claim"]});
     let mut manifest_file = BufWriter::new(file(&path.join("manifest.json"))?);
     serde_json::to_writer_pretty(&mut manifest_file, &manifest)?;
     manifest_file.flush()?;
@@ -671,7 +729,43 @@ fn block_counts(ring: &Ring, rate: u32, channels: u16) -> Value {
 }
 
 #[cfg(target_os = "macos")]
-fn capture(s: Arc<Session>) -> Result<(cpal::Stream, Value), String> {
+struct InputCapture {
+    stream: cpal::Stream,
+    enabled: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "macos")]
+fn retire_input(input: InputCapture, info: &mut Value) {
+    use super::audio::{stop_and_release, RETIRE_ATTEMPTS, RETIRE_INTERVAL};
+
+    input.enabled.store(false, Ordering::Release);
+    for attempt in 1..=RETIRE_ATTEMPTS {
+        match stop_and_release(&input.stream) {
+            Ok(()) => {
+                info["nativeStop"] = json!({"status":"paused_and_disposed","attempts":attempt});
+                return;
+            }
+            Err((operation, error)) => {
+                info["nativeStop"] = json!({"status":"failed","operation":operation,"error":error,"attempts":attempt});
+                if attempt < RETIRE_ATTEMPTS {
+                    thread::sleep(RETIRE_INTERVAL);
+                }
+            }
+        }
+    }
+    info["reason"] = json!("native_input_retire_failed_restart_required");
+    if info["status"] == "available" {
+        info["status"] = json!("error");
+    }
+    eprintln!("[audio-pipeline] input native retirement failed; restart required");
+    // One diagnostic input per process. Preserve callback memory if disposal
+    // cannot be confirmed, with its PCM gate disabled permanently.
+    std::mem::forget(input);
+}
+
+#[cfg(target_os = "macos")]
+fn capture(s: Arc<Session>) -> Result<(InputCapture, Value), String> {
     let (uid, name) = {
         let o = s.output.lock().map_err(|_| "output metadata")?;
         (
@@ -707,25 +801,34 @@ fn capture(s: Arc<Session>) -> Result<(cpal::Stream, Value), String> {
         d: &cpal::Device,
         cfg: &cpal::StreamConfig,
         s: Arc<Session>,
-    ) -> Result<cpal::Stream, String>
+    ) -> Result<InputCapture, String>
     where
         f32: cpal::FromSample<T>,
     {
-        let failed = s.clone();
-        d.build_input_stream(
-            cfg,
-            move |data: &[T], _| {
-                s.capture_to(&s.c, data.len(), 0, 0, |i| data[i].to_sample::<f32>());
-            },
-            move |_| {
-                failed.finish(5);
-            },
-            None,
-        )
-        .map_err(|e| format!("BlackHole input open/permission: {e}"))
+        let enabled = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let capture_enabled = enabled.clone();
+        let error = failed.clone();
+        let stream = d
+            .build_input_stream(
+                cfg,
+                move |data: &[T], _| {
+                    if capture_enabled.load(Ordering::Acquire) {
+                        s.capture_to(&s.c, data.len(), 0, 0, |i| data[i].to_sample::<f32>());
+                    }
+                },
+                move |_| error.store(true, Ordering::Release),
+                None,
+            )
+            .map_err(|e| format!("BlackHole input open/permission: {e}"))?;
+        Ok(InputCapture {
+            stream,
+            enabled,
+            failed,
+        })
     }
     let opened = s.us();
-    let stream = match format {
+    let input = match format {
         cpal::SampleFormat::F32 => build::<f32>(&endpoint.device, &config, s.clone()),
         cpal::SampleFormat::F64 => build::<f64>(&endpoint.device, &config, s.clone()),
         cpal::SampleFormat::I16 => build::<i16>(&endpoint.device, &config, s.clone()),
@@ -733,28 +836,32 @@ fn capture(s: Arc<Session>) -> Result<(cpal::Stream, Value), String> {
         cpal::SampleFormat::U16 => build::<u16>(&endpoint.device, &config, s.clone()),
         _ => Err("native input sample format unsupported".into()),
     }?;
-    if !s.eligible() || !super::macos_audio::still_present(&uid, &name) {
-        return Err("PTT ended or endpoint changed during input setup".into());
+    if !s.eligible() || !super::macos_audio::still_present(&uid, &name, endpoint.object_id) {
+        return Ok((
+            input,
+            json!({"status":"unavailable","reason":"PTT ended or endpoint changed during input setup"}),
+        ));
     }
-    stream
-        .play()
-        .map_err(|e| format!("BlackHole input play/permission: {e}"))?;
+    if let Err(error) = input.stream.play() {
+        return Ok((
+            input,
+            json!({"status":"unavailable","reason":format!("BlackHole input play/permission: {error}")}),
+        ));
+    }
+    input.enabled.store(true, Ordering::Release);
     Ok((
-        stream,
+        input,
         json!({"status":"available","deviceUid":uid,"deviceName":name,"sampleRate":config.sample_rate.0,"channels":config.channels,"sourceFormat":format!("{format:?}"),"wavFormat":"normalized IEEE float32","openStartedUs":opened,"playReturnedUs":s.us()}),
     ))
-}
-#[cfg(not(target_os = "macos"))]
-fn capture(_: Arc<Session>) -> Result<(cpal::Stream, Value), String> {
-    Err("C is macOS only".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     fn parent() -> PathBuf {
-        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../.agent_temp/macos-audio-pipeline-diagnostics-2026-12-09/synthetic");
+        let base = std::env::var_os("GPTW_AUDIO_TEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("gptw-audio-pipeline-tests"));
         fs::create_dir_all(&base).unwrap();
         base
     }

@@ -110,7 +110,7 @@ export default function DevicesSettings() {
     let timer: ReturnType<typeof setInterval> | undefined;
     void refresh().then(() => {
       if (unsupported()) return;
-      void act("recheck_audio");
+      void act("recheck_audio", { automatic: true });
       if (mounted) timer = setInterval(() => void refresh(), 500);
     });
     const onKey = (event: KeyboardEvent) => {
