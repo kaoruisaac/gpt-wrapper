@@ -1,4 +1,4 @@
-//! P8AU and a bounded, fail-closed WASAPI/CoreAudio bridge. No PCM is persisted or logged.
+//! P8AU and a bounded, fail-closed WASAPI/CoreAudio bridge. PCM export requires separate explicit one-shot pipeline activation.
 use super::{control::Replay, ima_adpcm, store::Transport, wire::unhex};
 use crate::audio_diagnostics as diagnostics;
 use aes_gcm::{aead::AeadInPlace, Aes256Gcm, KeyInit, Nonce, Tag};
@@ -209,6 +209,7 @@ pub struct Bridge {
     pub square_sum: f64,
     pub sample_count: u64,
     rendered_frames: u64,
+    pipeline: Option<Arc<super::audio_pipeline::Session>>,
     ble_segment: Option<BleSegmentStats>,
     ble_completed: Option<BleSegmentStats>,
     ble_summary_overwrites: u64,
@@ -241,6 +242,7 @@ impl Default for Bridge {
             square_sum: 0.,
             sample_count: 0,
             rendered_frames: 0,
+            pipeline: None,
             ble_segment: None,
             ble_completed: None,
             ble_summary_overwrites: 0,
@@ -268,6 +270,13 @@ impl Bridge {
             && self.callback_at.elapsed() < Duration::from_millis(500)
     }
     pub fn clear(&mut self) {
+        if let Some(s) = &self.pipeline {
+            if s.active()
+                && (!self.queue.is_empty() || !self.samples.is_empty() || self.expected.is_some())
+            {
+                s.resets.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         self.queue.clear();
         self.samples.clear();
         self.expected = None;
@@ -282,6 +291,9 @@ impl Bridge {
         }
     }
     pub fn close(&mut self) {
+        if let Some(s) = &self.pipeline {
+            s.finish(1);
+        }
         self.finish_ble_summary();
         self.gate = false;
         self.clear();
@@ -309,6 +321,11 @@ impl Bridge {
                 self.os_epoch = super::workstation::generation();
             }
             self.gate = self.ready();
+            if self.gate {
+                if let Some(s) = &self.pipeline {
+                    s.begin(segment, ble_generation.is_some(), seen);
+                }
+            }
             if diagnostics::enabled() {
                 if !self.gate {
                     // Retain the existing queue behavior if readiness changed here.
@@ -346,6 +363,11 @@ impl Bridge {
         }
         let Some((seq, format, pcm)) = codec.decode(packet, self.segment, transport) else {
             self.rejected += 1;
+            if let Some(s) = &self.pipeline {
+                if s.active() {
+                    s.rejected.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             if let Some(stats) = self.ble_segment.as_mut() {
                 stats.decode_drops += 1;
             }
@@ -353,6 +375,9 @@ impl Bridge {
             return;
         };
         let late = self.expected.is_some_and(|e| seq < e);
+        if let Some(s) = &self.pipeline {
+            s.decoded(seq, &pcm, matches!(format, AudioFormat::Adpcm), late);
+        }
         if let Some(stats) = self.ble_segment.as_mut() {
             stats.record(seq, format, late);
         }
@@ -365,6 +390,11 @@ impl Bridge {
         }
         self.queue.insert(seq, pcm);
         self.max_queue = self.max_queue.max(self.queue.len());
+        if let Some(s) = &self.pipeline {
+            if s.active() {
+                s.queue_high.fetch_max(self.queue.len(), Ordering::Relaxed);
+            }
+        }
         self.valid += 1;
         let gap = self.last_audio.elapsed();
         if gap > Duration::from_millis(35) && gap < Duration::from_millis(300) {
@@ -399,6 +429,11 @@ impl Bridge {
         self.expected = Some(seq + 1);
         let pcm = self.queue.remove(&seq).unwrap_or_else(|| {
             self.underruns += 1;
+            if let Some(s) = &self.pipeline {
+                if s.active() {
+                    s.underruns.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             self.next_target = (self.next_target + 1).min(10);
             [0.; 320]
         });
@@ -425,6 +460,10 @@ impl Bridge {
 }
 pub fn start(shared: Arc<Mutex<Bridge>>, stop: Arc<AtomicBool>) {
     thread::spawn(move || {
+        let pipeline = super::audio_pipeline::launch(stop.clone());
+        if let Ok(mut b) = shared.lock() {
+            b.pipeline = pipeline;
+        }
         let mut stream: Option<(cpal::Stream, Option<String>)> = None;
         let mut checked = Instant::now();
         let mut opened = Instant::now();
@@ -573,6 +612,61 @@ fn validate_cable_counts(outputs: usize, inputs: usize) -> Result<(), &'static s
     }
 }
 
+// Same rendering path used by the native callback and synthetic lock-miss tests.
+fn render_output<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    out: &mut [T],
+    channels: usize,
+    shared: &Mutex<Bridge>,
+    log_lock_misses: bool,
+    track: bool,
+) -> u64 {
+    for s in out.iter_mut() {
+        *s = T::from_sample(0.);
+    }
+    let mut capture_flags = 0;
+    if let Ok(mut b) = shared.try_lock() {
+        b.callback_at = Instant::now();
+        if b.status == "Starting" {
+            b.status = "Ready".into();
+        }
+        if b.status != "Ready" {
+            b.close();
+            return capture_flags;
+        }
+        if b.gate
+            && (b.os_epoch != super::workstation::generation() || !super::workstation::ready())
+        {
+            b.close();
+            return capture_flags;
+        }
+        if b.gate {
+            b.rendered_frames += (out.len() / channels) as u64;
+        }
+        if track && b.expected.is_none() {
+            capture_flags |= 2;
+        }
+        if track
+            && (!b.gate
+                || b.control_seen.elapsed() > Duration::from_secs(2)
+                || b.last_audio.elapsed() > Duration::from_millis(300))
+        {
+            capture_flags |= 4;
+        }
+        for frame in out.chunks_mut(channels) {
+            let v = b.next();
+            for sample in frame {
+                *sample = T::from_sample(v);
+            }
+        }
+    } else {
+        capture_flags |= 1;
+        if log_lock_misses {
+            CALLBACK_LOCK_MISSES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    capture_flags
+}
+
 fn open(shared: Arc<Mutex<Bridge>>) -> Result<(cpal::Stream, Option<String>), &'static str> {
     let host = cpal::default_host();
     #[cfg(windows)]
@@ -624,43 +718,26 @@ fn open(shared: Arc<Mutex<Bridge>>) -> Result<(cpal::Stream, Option<String>), &'
         config: &cpal::StreamConfig,
         shared: Arc<Mutex<Bridge>>,
         channels: usize,
-    ) -> Result<cpal::Stream, &'static str> {
+    ) -> Result<cpal::Stream, &'static str>
+    where
+        f32: cpal::FromSample<T>,
+    {
         let failed = shared.clone();
+        let pipeline = shared.lock().ok().and_then(|b| b.pipeline.clone());
         let log_lock_misses = diagnostics::enabled();
         device
             .build_output_stream(
                 config,
                 move |out: &mut [T], _| {
-                    for s in out.iter_mut() {
-                        *s = T::from_sample(0.);
-                    }
-                    if let Ok(mut b) = shared.try_lock() {
-                        b.callback_at = Instant::now();
-                        if b.status == "Starting" {
-                            b.status = "Ready".into();
-                        }
-                        if b.status != "Ready" {
-                            b.close();
-                            return;
-                        }
-                        if b.gate
-                            && (b.os_epoch != super::workstation::generation()
-                                || !super::workstation::ready())
-                        {
-                            b.close();
-                            return;
-                        }
-                        if b.gate {
-                            b.rendered_frames += (out.len() / channels) as u64;
-                        }
-                        for frame in out.chunks_mut(channels) {
-                            let v = b.next();
-                            for sample in frame {
-                                *sample = T::from_sample(v);
-                            }
-                        }
-                    } else if log_lock_misses {
-                        CALLBACK_LOCK_MISSES.fetch_add(1, Ordering::Relaxed);
+                    let capture_flags = render_output(
+                        out,
+                        channels,
+                        &shared,
+                        log_lock_misses,
+                        pipeline.as_ref().is_some_and(|s| s.active()),
+                    );
+                    if let Some(s) = &pipeline {
+                        s.rendered(out, capture_flags);
                     }
                 },
                 move |_| {
@@ -672,6 +749,15 @@ fn open(shared: Arc<Mutex<Bridge>>) -> Result<(cpal::Stream, Option<String>), &'
                 None,
             )
             .map_err(|_| "output_open_failed")
+    }
+    if let Some(s) = shared.lock().ok().and_then(|b| b.pipeline.clone()) {
+        s.output(
+            config.sample_rate.0,
+            config.channels,
+            format!("{format:?}"),
+            identity.clone(),
+            capture_label.clone().or_else(|| device.name().ok()),
+        );
     }
     let shared_label = shared.clone();
     let stream = match format {
@@ -701,6 +787,22 @@ fn open(shared: Arc<Mutex<Bridge>>) -> Result<(cpal::Stream, Option<String>), &'
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn real_callback_lock_miss_writes_actual_format_silence() {
+        let shared = Mutex::new(Bridge::default());
+        let _held = shared.lock().unwrap();
+        let mut signed = [123i16; 256];
+        let flags = render_output(&mut signed, 2, &shared, false, true);
+        assert_eq!(flags, 1);
+        assert!(signed.iter().all(|&x| x == 0));
+        let mut unsigned = [123u16; 256];
+        assert_eq!(render_output(&mut unsigned, 2, &shared, false, true), 1);
+        assert!(unsigned.iter().all(|&x| x == 32768));
+        let mut float = [1f32; 256];
+        assert_eq!(render_output(&mut float, 2, &shared, false, true), 1);
+        assert!(float.iter().all(|&x| x == 0.));
+    }
+
     #[test]
     fn cable_inventory_distinguishes_absence_from_broken_install() {
         assert_eq!(validate_cable_counts(0, 0), Err("cable_missing"));

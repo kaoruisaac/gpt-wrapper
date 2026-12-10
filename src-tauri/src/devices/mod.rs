@@ -1,4 +1,5 @@
 mod audio;
+mod audio_pipeline;
 mod ble;
 mod ble_frame;
 mod control;
