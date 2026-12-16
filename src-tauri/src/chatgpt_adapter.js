@@ -26,7 +26,7 @@
   const CONTROL_LABELS = {
     stop: ["停止", "Stop"],
     send: ["傳送", "Send"],
-    voice: ["開始語音對話", "Start Voice"],
+    voice: ["開始語音對話", "Start Voice", "聽寫"],
   };
 
   const composer = () =>

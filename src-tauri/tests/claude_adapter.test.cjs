@@ -26,6 +26,7 @@ function harness({ hostname = "claude.ai", text = "", top = true, script = claud
   const messages = [];
   const controls = {
     "口述輸入": control("口述輸入"),
+    "按住即可錄音": control("按住即可錄音"),
     "完成聽寫": control("完成聽寫"),
     "停止口述輸入": control("停止口述輸入"),
     "傳送訊息": control("傳送訊息"),
@@ -169,6 +170,30 @@ test("cancel drops a queued Submit", () => {
   h.composer.innerText = "words";
   h.advance(5000);
   assert.equal(h.controls["傳送訊息"].clicks, 0);
+});
+
+test("hold-to-record label is Voice without changing status priority", () => {
+  const h = harness();
+  h.controls["口述輸入"].shown = false;
+  h.mutate();
+  h.advance(100);
+  h.controls["按住即可錄音"].shown = true;
+  h.mutate();
+  h.advance(100);
+  h.controls["傳送訊息"].shown = true;
+  h.mutate();
+  h.advance(100);
+  h.controls["停止回應"].shown = true;
+  h.mutate();
+  h.advance(100);
+  h.controls["停止回應"].shown = false;
+  h.controls["傳送訊息"].shown = false;
+  h.mutate();
+  h.advance(800);
+  h.controls["按住即可錄音"].shown = false;
+  h.mutate();
+  h.advance(100);
+  assert.deepEqual(h.statuses(), ["voice", "fallback", "voice", "send", "working", "voice", "fallback"]);
 });
 
 test("status follows Claude controls and debounces the Working exit", () => {

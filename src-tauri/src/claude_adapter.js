@@ -82,7 +82,7 @@
     if (control(LABELS.stop)) return "working";
     const send = control(LABELS.send);
     if (send && enabled(send)) return "send";
-    if (control(LABELS.start)) return "voice";
+    if (control(LABELS.start) || control("按住即可錄音")) return "voice";
     return "fallback";
   };
 

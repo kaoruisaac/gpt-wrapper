@@ -67,6 +67,17 @@ h.window.__GPT_WRAPPER__.reportStatus();
 assert.equal(JSON.parse(h.sent.at(-1)).status, "voice");
 assert.equal(h.sent.length, 7);
 
+// Dictation is also a Voice tab status, but Send and Working retain priority.
+const dictation = harness();
+dictation.change("聽寫");
+dictation.change("傳送", "聽寫");
+dictation.change("停止", "傳送", "聽寫");
+dictation.change("聽寫");
+dictation.change();
+assert.deepEqual(dictation.sent.map((raw) => JSON.parse(raw).status), [
+  "fallback", "voice", "send", "working", "voice", "fallback",
+]);
+
 const missing = harness(false);
 assert.equal(missing.sent.length, 0);
 missing.window.chrome = { webview: { postMessage: (raw) => missing.sent.push(raw) } };
