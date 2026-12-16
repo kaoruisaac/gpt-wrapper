@@ -71,6 +71,17 @@ test("Claude Dictation uses the exact confirmed Claude device ID", async () => {
   assert.equal(other.calls[0].audio.deviceId, undefined, "unclassified capture stays native");
 });
 
+for (const finishLabel of ["完成聽寫", "停止口述輸入"]) {
+  test(`Claude ${finishLabel} clears dictation routing intent`, async () => {
+    const h = route();
+    h.api.configure({ mode: "device", deviceId: "claude-B", label: "USB B", groupId: "" }, 2);
+    h.click("口述輸入");
+    assert.equal(h.click(finishLabel), false);
+    await h.mediaDevices.getUserMedia({ audio: true });
+    assert.equal(h.calls[0].audio, true, "capture after Finish keeps native constraints");
+  });
+}
+
 test("a choice from another origin is matched by its unique label", async () => {
   const h = route({
     inputs: [

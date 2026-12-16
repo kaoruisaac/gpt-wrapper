@@ -8,7 +8,7 @@
   // Initial selectors fixed by the dual-provider contract.
   const LABELS = Object.freeze({
     start: "口述輸入",
-    finish: "完成聽寫",
+    finish: Object.freeze(["完成聽寫", "停止口述輸入"]),
     send: "傳送訊息",
     stop: "停止回應",
   });
@@ -54,7 +54,7 @@
     return (el?.value ?? el?.innerText ?? el?.textContent ?? "").trim();
   };
 
-  const dictationActive = () => !!control(LABELS.finish);
+  const dictationActive = () => LABELS.finish.some((label) => !!control(label));
 
   const clearSubmittedDraftGuardIfChanged = () => {
     if (!state.sendClicked || state.activeSegment || composerText() === state.lastClickedText) return;

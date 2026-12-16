@@ -21,7 +21,7 @@
       control: "[aria-label]",
       dictation: ["口述輸入"],
       voice: [],
-      stop: ["完成聽寫"],
+      stop: ["完成聽寫", "停止口述輸入"],
     },
   };
   const providerId = Object.keys(PROVIDERS)

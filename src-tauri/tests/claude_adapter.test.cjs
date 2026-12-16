@@ -27,6 +27,7 @@ function harness({ hostname = "claude.ai", text = "", top = true, script = claud
   const controls = {
     "口述輸入": control("口述輸入"),
     "完成聽寫": control("完成聽寫"),
+    "停止口述輸入": control("停止口述輸入"),
     "傳送訊息": control("傳送訊息"),
     "停止回應": control("停止回應"),
   };
@@ -98,30 +99,34 @@ test("adapters only install in their own trusted top-level origin", () => {
   assert.equal(harness({ script: chatgpt, hostname: "chatgpt.com" }).api.provider, "chatgpt");
 });
 
-test("auto-submit waits for dictation end, changed text and a stable draft", () => {
-  const h = harness({ text: "prefix" });
-  h.api.prepareStart();
-  h.controls["完成聽寫"].shown = true;
-  h.api.finishPttSegment();
-  h.controls["傳送訊息"].shown = true;
-  assert.equal(h.api.requestExplicitSend(), "requested");
-  assert.equal(h.api.requestExplicitSend(), "already-pending");
-  h.advance(5000);
-  assert.equal(h.controls["傳送訊息"].clicks, 0, "never send while dictation is still active");
-  h.controls["完成聽寫"].shown = false;
-  h.advance(3000);
-  assert.equal(h.controls["傳送訊息"].clicks, 0, "an unchanged draft is not a transcript");
-  h.composer.innerText = "prefix spoken";
-  h.advance(600);
-  h.composer.innerText = "prefix spoken words";
-  h.advance(900);
-  assert.equal(h.controls["傳送訊息"].clicks, 0, "text still settling");
-  h.advance(300);
-  assert.equal(h.controls["傳送訊息"].clicks, 1);
-  assert.equal(h.api.requestExplicitSend(), "already-pending", "duplicate Submit taps are ignored");
-  h.advance(3000);
-  assert.equal(h.controls["傳送訊息"].clicks, 1, "the same draft is never sent twice");
-});
+for (const finishLabel of ["完成聽寫", "停止口述輸入"]) {
+  test(`auto-submit waits for ${finishLabel} to disappear, changed text and a stable draft`, () => {
+    const h = harness({ text: "prefix" });
+    h.api.prepareStart();
+    h.controls[finishLabel].shown = true;
+    h.api.finishPttSegment();
+    h.controls["傳送訊息"].shown = true;
+    h.composer.innerText = "partial transcript";
+    assert.equal(h.api.requestExplicitSend(), "requested");
+    assert.equal(h.api.requestExplicitSend(), "already-pending");
+    h.advance(5000);
+    assert.equal(h.controls["傳送訊息"].clicks, 0, "never send while dictation is still active");
+    h.composer.innerText = "prefix";
+    h.controls[finishLabel].shown = false;
+    h.advance(3000);
+    assert.equal(h.controls["傳送訊息"].clicks, 0, "an unchanged draft is not a transcript");
+    h.composer.innerText = "prefix spoken";
+    h.advance(600);
+    h.composer.innerText = "prefix spoken words";
+    h.advance(900);
+    assert.equal(h.controls["傳送訊息"].clicks, 0, "text still settling");
+    h.advance(300);
+    assert.equal(h.controls["傳送訊息"].clicks, 1);
+    assert.equal(h.api.requestExplicitSend(), "already-pending", "duplicate Submit taps are ignored");
+    h.advance(3000);
+    assert.equal(h.controls["傳送訊息"].clicks, 1, "the same draft is never sent twice");
+  });
+}
 
 test("timeout keeps the draft unsent and disabled Send blocks submission", () => {
   const h = harness({ text: "" });

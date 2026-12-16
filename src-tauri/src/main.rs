@@ -104,7 +104,7 @@ const fn rect_enabled_default() -> bool {
 
 // Claude dictation controls fixed by the dual-provider contract.
 const CLAUDE_START_LABEL: &str = "口述輸入";
-const CLAUDE_FINISH_LABEL: &str = "完成聽寫";
+const CLAUDE_FINISH_LABELS: &[&str] = &["完成聽寫", "停止口述輸入"];
 
 #[derive(Clone, Copy, Debug)]
 enum DictationTarget {
@@ -148,7 +148,7 @@ impl DictationTarget {
             // native send, so auto-submit=false can never send a message.
             Provider::Claude => match self {
                 Self::Start => (vec![CLAUDE_START_LABEL], vec![]),
-                Self::Finish { .. } => (vec![CLAUDE_FINISH_LABEL], vec![]),
+                Self::Finish { .. } => (CLAUDE_FINISH_LABELS.to_vec(), vec![]),
             },
         }
     }
@@ -5841,6 +5841,7 @@ mod provider_tab_tests {
         for allow_native_send in [false, true] {
             let finish = DictationTarget::Finish { allow_native_send }.rect_script(Provider::Claude);
             assert!(finish.contains("完成聽寫"));
+            assert!(finish.contains("停止口述輸入"));
             assert!(finish.contains("const nativeLabels = [];"));
             assert!(!finish.contains("停止聽寫"));
         }
@@ -5857,6 +5858,7 @@ mod provider_tab_tests {
         assert_eq!(provider_rect_script(None, DictationTarget::Start), "\"untrusted-origin\"");
         let probe = recovery_probe_script(Provider::Claude);
         assert!(probe.contains("完成聽寫"));
+        assert!(probe.contains("停止口述輸入"));
         assert!(probe.contains(r#"typeof finish === "string""#));
     }
 

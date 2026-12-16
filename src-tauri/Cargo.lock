@@ -1762,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "gpt-wrapper"
-version = "0.0.18"
+version = "0.0.19"
 dependencies = [
  "aes",
  "aes-gcm",
