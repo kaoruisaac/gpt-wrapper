@@ -48,7 +48,7 @@ pub struct Lease {
     pub applied: bool,
     pub capture: bool,
     pub attempt: String,
-    pub started: bool,
+    start_clicked: bool,
     origin: url::Origin,
     provider: Provider,
     created: Instant,
@@ -56,6 +56,10 @@ pub struct Lease {
 }
 
 impl Lease {
+    pub(super) fn audio_verified(&self) -> bool {
+        self.applied && self.start_clicked && self.capture
+    }
+
     fn log(&mut self, event: &str, details: impl Serialize) {
         if !diagnostics::enabled() || self.diagnostic_count >= 24 {
             return;
@@ -380,7 +384,7 @@ pub fn prepare_route(app: &AppHandle, tab: usize, generation: usize) -> bool {
         applied: false,
         capture: false,
         attempt: String::new(),
-        started: false,
+        start_clicked: false,
         origin: url.origin(),
         provider,
         created: Instant::now(),
@@ -403,7 +407,7 @@ pub fn prepare_route(app: &AppHandle, tab: usize, generation: usize) -> bool {
                 let state = app.state::<super::Devices>();
                 if let Ok(mut h) = state.host.lock() {
                     if h.runtime.lease.as_ref().is_some_and(|l| {
-                        l.route == route && (!l.capture || !l.started)
+                        l.route == route && !l.audio_verified()
                     }) {
                         fault_locked(&mut h, "route_or_start_timeout");
                     }
@@ -429,12 +433,12 @@ pub fn route_ready(app: &AppHandle, tab: usize) -> Option<bool> {
                 .is_some_and(|s| s.identity == l.identity && s.held && !s.paused)
     })
 }
-pub fn started(app: &AppHandle, tab: usize, generation: usize) {
+pub fn start_clicked(app: &AppHandle, tab: usize, generation: usize) {
     if let Ok(mut h) = app.state::<super::Devices>().host.lock() {
         if let Some(l) = &mut h.runtime.lease {
             if l.tab == tab && l.generation == generation {
-                l.started = true;
-                l.log("started", ());
+                l.start_clicked = true;
+                l.log("startClicked", ());
             }
         }
     }
@@ -494,13 +498,14 @@ pub fn route_message(app: &AppHandle, tab: usize, source: &str, value: &Value) -
                 crate::schedule_ptt_start(w, tracker.clone(), tab, generation, true);
             }
         }
-        Some("attempt") if lease.applied && newer_attempt(attempt, &lease.attempt) => {
+        Some("attempt")
+            if lease.applied && lease.start_clicked && newer_attempt(attempt, &lease.attempt) =>
+        {
             lease.attempt = attempt.into();
-            if cfg!(target_os = "macos") {
-                lease.capture = false;
-            }
+            let was_verified = lease.capture;
+            lease.capture = false;
             lease.log("attempt", ());
-            if cfg!(target_os = "macos") {
+            if was_verified || cfg!(target_os = "macos") {
                 if let Ok(mut bridge) = h.bridge.lock() {
                     bridge.close();
                 }
@@ -513,6 +518,11 @@ pub fn route_message(app: &AppHandle, tab: usize, source: &str, value: &Value) -
             {
                 lease.capture = true;
                 lease.log("verified", evidence.as_ref());
+                // Capture can win the race with the Finish control. Drain any
+                // queued release exactly once, outside the host lock.
+                let generation = lease.generation;
+                drop(h);
+                crate::complete_ptt_start(app, tracker, generation);
             } else {
                 fault_locked(&mut h, "capture_processing_unverified");
             }
@@ -644,8 +654,7 @@ pub fn send_allowed(app: &AppHandle, tab: usize, generation: usize) -> bool {
         && h.runtime.lease.as_ref().is_some_and(|l| {
             l.tab == tab
                 && l.generation == generation
-                && l.capture
-                && l.started
+                && l.audio_verified()
                 && h.runtime
                     .live
                     .as_ref()
@@ -682,6 +691,39 @@ pub fn close_bridge(bridge: &Arc<Mutex<Bridge>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_requires_guarded_start_and_verified_route_without_dom_confirmation() {
+        let mut lease = Lease {
+            identity: Identity {
+                device: "test".into(),
+                pair_id: "pair".into(),
+                dn: "d".into(),
+                hn: "h".into(),
+                press: 1,
+            },
+            tab: 1,
+            generation: 1,
+            route: "test".into(),
+            applied: true,
+            start_clicked: true,
+            capture: true,
+            attempt: "1-1".into(),
+            origin: url::Url::parse("https://claude.ai").unwrap().origin(),
+            provider: Provider::Claude,
+            created: Instant::now(),
+            diagnostic_count: 0,
+        };
+        assert!(lease.audio_verified());
+        lease.capture = false;
+        assert!(!lease.audio_verified());
+        lease.capture = true;
+        lease.start_clicked = false;
+        assert!(!lease.audio_verified());
+        lease.start_clicked = true;
+        lease.applied = false;
+        assert!(!lease.audio_verified());
+    }
 
     #[test]
     fn capture_evidence_requires_exact_live_device_and_explicit_echo_cancellation_off() {

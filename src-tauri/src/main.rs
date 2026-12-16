@@ -3279,6 +3279,7 @@ fn trusted_click_guarded(webview: &Webview, target: DictationTarget, guard: Opti
                                 if !tracker.mark_start_clicked(*tab_id, *generation) {
                                     return;
                                 }
+                                devices::runtime::start_clicked(app, *tab_id, *generation);
                             }
                             Some(ClickGuard::Finish(tracker, _, _, generation, _, _))
                                 if tracker.finish_in_flight.load(Ordering::SeqCst) != *generation =>
@@ -3438,6 +3439,16 @@ fn fail_start(app: AppHandle, tracker: Arc<PttTracker>, tab_id: usize, generatio
     );
 }
 
+// Either the current device capture or a visible Finish control can
+// complete Start. Only verified device capture grants ESP32 audio.
+fn complete_ptt_start(app: &AppHandle, tracker: &Arc<PttTracker>, generation: usize) {
+    if let Some(events) = tracker.start_completed(generation) {
+        for event in events {
+            handle_ptt_event(app, event, tracker);
+        }
+    }
+}
+
 fn verify_start_visible(
     app: AppHandle,
     tracker: Arc<PttTracker>,
@@ -3467,12 +3478,7 @@ fn verify_start_visible(
         script,
         move |result, _| {
             if matches!(result.as_deref().map(serde_json::from_str::<Option<Rect>>), Ok(Ok(Some(_)))) {
-                if let Some(events) = tracker.start_completed(generation) {
-                    devices::runtime::started(&app, tab_id, generation);
-                    for event in events {
-                        handle_ptt_event(&app, event, &tracker);
-                    }
-                }
+                complete_ptt_start(&app, &tracker, generation);
             } else {
                 thread::spawn({
                     let app = app.clone();
@@ -5222,6 +5228,20 @@ mod ptt_tests {
         ptt.finish_in_flight.store(generation, Ordering::SeqCst);
         ptt.clear_tab(8);
         assert!(ptt.finish_completed(generation).is_none());
+    }
+
+    #[test]
+    fn capture_and_dom_callbacks_cannot_replay_queued_release() {
+        let ptt = PttTracker::new();
+        let generation = ptt.begin(PttSource::Device, 9).unwrap();
+        ptt.start_in_flight.store(generation, Ordering::SeqCst);
+        assert!(ptt.defer_during_finish(PttEvent::Up(PttSource::Device)));
+        assert!(ptt.start_completed(generation + 1).is_none());
+        assert_eq!(
+            ptt.start_completed(generation).unwrap(),
+            VecDeque::from([PttEvent::Up(PttSource::Device)])
+        );
+        assert!(ptt.start_completed(generation).is_none());
     }
 
     #[test]

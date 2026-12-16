@@ -1444,9 +1444,7 @@ fn run(
                     })
                     && h.runtime.lease.as_ref().is_some_and(|l| {
                         live.is_some_and(|s| s.identity == l.identity)
-                            && l.applied
-                            && l.capture
-                            && l.started
+                            && l.audio_verified()
                     });
                 let g = format!(
                     "X1|G|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",

@@ -34,6 +34,12 @@ Each GitHub Release from v0.0.8 on carries two assets:
 
 Releases up to v0.0.7 contain only the Windows installer.
 
+### ESP32 dictation audio policy (v0.0.18)
+
+The selected microphone verification policy (B) supersedes the earlier requirement to observe the Finish control before granting audio. On Windows and macOS, after the guarded Start click, the current ChatGPT or Claude dictation request must verify the exact virtual microphone on its own temporary route. Audio can then flow while the authenticated PTT is held, even if the Finish control has not appeared. The existing macOS processing checks still apply. No audio is replayed from before permission.
+
+Release still closes the audio gate. Finishing and sending still require the provider's controls. If Finish cannot be confirmed, the app suppresses Send and enters recovery. Keyboard PTT is unchanged.
+
 ## Releases (maintainers)
 
 `.github/workflows/release.yml` is the only workflow that creates or publishes a GitHub Release. It runs when a `vX.Y.Z` tag is pushed (three numeric parts without leading zeroes; `v0.0.8-beta` and similar are rejected):

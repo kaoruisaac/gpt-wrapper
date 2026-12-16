@@ -110,7 +110,7 @@ pub mod runtime {
         None
     }
 
-    pub fn started(_app: &AppHandle, _tab: usize, _generation: usize) {}
+    pub fn start_clicked(_app: &AppHandle, _tab: usize, _generation: usize) {}
 
     /// Device route messages are never accepted.
     pub fn route_message(_app: &AppHandle, _tab: usize, _value: &serde_json::Value) -> bool {
