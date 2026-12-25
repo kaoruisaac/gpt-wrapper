@@ -1,0 +1,62 @@
+name: Publish one verified release platform
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        required: true
+        type: string
+      tag_commit:
+        required: true
+        type: string
+      release_id:
+        required: true
+        type: string
+      platform:
+        required: true
+        type: string
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+    # Serialize only the short asset mutations for this tag. The builds run
+    # independently and never hold this lock.
+    concurrency:
+      group: release-assets-${{ github.repository }}-${{ inputs.release_tag }}
+      cancel-in-progress: false
+    steps:
+      - name: Check out publishing logic from the invoking workflow revision
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Test per-platform publishing logic
+        run: node --test tests/release-platform.test.cjs
+
+      - name: Download this platform's verified artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: gpt-wrapper-${{ inputs.release_tag }}-${{ inputs.platform == 'windows' && 'windows-x64-nsis' || 'macos-arm64-dmg' }}
+          path: release-assets
+
+      - name: Publish verified platform without waiting for the other
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          TAG_COMMIT: ${{ inputs.tag_commit }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          RELEASE_PLATFORM: ${{ inputs.platform }}
+        run: |
+          set -euo pipefail
+          node scripts/release/publish-platform.cjs "$RELEASE_TAG" "$TAG_COMMIT" "$RELEASE_ID" "$RELEASE_PLATFORM" release-assets

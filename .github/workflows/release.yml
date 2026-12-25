@@ -1,19 +1,9 @@
 name: Release
 
-# The only workflow that creates or publishes a GitHub Release.
-#
-#   prepare  -> validate the vX.Y.Z tag, version sync and Apple secret presence
-#   draft    -> create (or reuse) one draft Release for the tag
-#   windows  -> Windows x64 NSIS installer           (Actions artifact only)
-#   macos    -> Developer ID signed, notarized, stapled Apple Silicon DMG
-#                                                    (Actions artifact only)
-#   publish  -> only after both builds succeeded: attach exactly the verified
-#               assets to the draft, then publish it
-#
-# Any failure leaves the draft unpublished. Retry with "Re-run failed jobs", or
-# run this workflow manually with an existing tag; the exact tag commit is
-# always checked out, a published Release is never modified, and the tag is
-# never created or moved by this workflow.
+# Build each platform from the exact tag, independently. A successful platform
+# publishes its verified asset immediately. A one-platform release is a public
+# prerelease (not latest); the other platform can append later and promote it.
+# No published asset is ever overwritten and the tag is never moved.
 
 on:
   push:
@@ -25,6 +15,15 @@ on:
         description: 'Existing release tag to (re)build and publish, e.g. v0.0.8'
         required: true
         type: string
+      platform:
+        description: 'Build both platforms or only the requested platform'
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - windows
+          - macos
 
 permissions:
   contents: read
@@ -89,28 +88,8 @@ jobs:
           version="$(node scripts/release/release-metadata.cjs verify-tag "$RELEASE_TAG")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Check required Apple secrets are present
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_PRIVATE: ${{ secrets.APPLE_API_KEY_PRIVATE }}
-        run: |
-          set -euo pipefail
-          missing=0
-          for secret_name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
-            APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_PRIVATE; do
-            if [ -z "${!secret_name:-}" ]; then
-              echo "::error::Missing required secret: ${secret_name}"
-              missing=1
-            fi
-          done
-          [ "$missing" -eq 0 ]
-
   draft:
-    name: Create or reuse draft release
+    name: Create or reuse release
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -123,7 +102,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG_COMMIT: ${{ needs.prepare.outputs.sha }}
     steps:
-      - name: Create or reuse the draft
+      - name: Resolve release for this tag
         id: release
         run: |
           set -euo pipefail
@@ -139,7 +118,7 @@ jobs:
 
           find_releases() {
             gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
-              --jq '.[] | select(.tag_name == env.RELEASE_TAG) | "\(.id) \(.draft)"'
+              --jq '.[] | select(.tag_name == env.RELEASE_TAG) | "\(.id) \(.draft) \(.prerelease)"'
           }
 
           matches="$(find_releases)"
@@ -153,22 +132,23 @@ jobs:
               -f name="GPT Wrapper $RELEASE_TAG" \
               -F draft=true \
               -F generate_release_notes=true \
-              --jq '"\(.id) \(.draft)"')"
+              --jq '"\(.id) \(.draft) \(.prerelease)"')"
             count=1
           fi
           if [ "$count" -ne 1 ]; then
             echo "Expected exactly one release for $RELEASE_TAG, found $count; resolve duplicates manually." >&2
             exit 1
           fi
-          read -r release_id is_draft <<<"$matches"
-          if [ "$is_draft" != "true" ]; then
-            echo "Release $RELEASE_TAG is already published; refusing to modify it." >&2
+          read -r release_id is_draft is_prerelease <<<"$matches"
+          if [ "$is_draft" != "true" ] && [ "$is_prerelease" != "true" ]; then
+            echo "Release $RELEASE_TAG is already fully published; refusing to modify it." >&2
             exit 1
           fi
           echo "id=$release_id" >> "$GITHUB_OUTPUT"
-          echo "Using draft release $release_id for $RELEASE_TAG"
+          echo "Using release $release_id for $RELEASE_TAG"
 
   windows:
+    if: github.event_name != 'workflow_dispatch' || inputs.platform != 'macos'
     name: Build Windows x64 NSIS
     needs: [prepare, draft]
     runs-on: windows-2022
@@ -245,6 +225,7 @@ jobs:
           overwrite: true
 
   macos:
+    if: github.event_name != 'workflow_dispatch' || inputs.platform != 'windows'
     name: Build, sign and notarize macOS ARM64
     needs: [prepare, draft]
     runs-on: macos-15
@@ -571,83 +552,28 @@ jobs:
           echo "Apple signing credentials removed; original keychain state restored."
           exit 0
 
-  publish:
-    name: Attach verified assets and publish
-    needs: [prepare, draft, windows, macos]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  publish_windows:
+    name: Publish verified Windows installer
+    needs: [prepare, draft, windows]
     permissions:
+      actions: read
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      RELEASE_ID: ${{ needs.draft.outputs.release_id }}
-      TAG_COMMIT: ${{ needs.prepare.outputs.sha }}
-    steps:
-      - name: Check out the exact tag commit
-        uses: actions/checkout@v6
-        with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
-          persist-credentials: false
+    uses: ./.github/workflows/release-platform.yml
+    with:
+      release_tag: v${{ needs.prepare.outputs.version }}
+      tag_commit: ${{ needs.prepare.outputs.sha }}
+      release_id: ${{ needs.draft.outputs.release_id }}
+      platform: windows
 
-      - name: Confirm tag commit
-        run: |
-          set -euo pipefail
-          [ "$(git rev-parse HEAD)" = "$TAG_COMMIT" ] || { echo "Checked-out commit is not $TAG_COMMIT" >&2; exit 1; }
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-
-      - name: Download verified build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: gpt-wrapper-${{ env.RELEASE_TAG }}-*
-          path: release-assets
-          merge-multiple: true
-
-      - name: Check expected asset set
-        run: node scripts/release/release-metadata.cjs check-assets release-assets "$RELEASE_TAG"
-
-      - name: Confirm tag target and draft state
-        run: |
-          set -euo pipefail
-          remote_commit="$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)"
-          [ "$remote_commit" = "$TAG_COMMIT" ] || { echo "Tag $RELEASE_TAG moved to $remote_commit; refusing to publish." >&2; exit 1; }
-          release="$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '"\(.tag_name) \(.draft)"')"
-          [ "$release" = "$RELEASE_TAG true" ] || { echo "Release $RELEASE_ID is no longer the draft for $RELEASE_TAG ($release)." >&2; exit 1; }
-          count="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
-            --jq '.[] | select(.tag_name == env.RELEASE_TAG) | .id' | grep -c . || true)"
-          [ "$count" -eq 1 ] || { echo "Expected exactly one release for $RELEASE_TAG, found $count." >&2; exit 1; }
-
-      - name: Attach assets to the draft
-        run: |
-          set -euo pipefail
-          expected="$(ls release-assets)"
-          gh api "repos/$GH_REPO/releases/$RELEASE_ID/assets?per_page=100" --jq '.[].name' | while IFS= read -r name; do
-            if ! grep -Fxq "$name" <<<"$expected"; then
-              echo "Draft already holds an unexpected asset: $name. Remove it from the draft, then retry." >&2
-              exit 1
-            fi
-          done
-          # --clobber is only ever applied to this unpublished draft, so a retry
-          # replaces assets of an earlier failed attempt with the verified ones.
-          gh release upload "$RELEASE_TAG" release-assets/* --clobber
-
-      - name: Verify draft asset set
-        run: |
-          set -euo pipefail
-          gh api "repos/$GH_REPO/releases/$RELEASE_ID/assets?per_page=100" \
-            --jq '[.[] | {name, size, state}]' > "$RUNNER_TEMP/release-assets.json"
-          node scripts/release/release-metadata.cjs check-release "$RELEASE_TAG" "$RUNNER_TEMP/release-assets.json" release-assets
-
-      - name: Publish the release
-        run: |
-          set -euo pipefail
-          url="$(gh api -X PATCH "repos/$GH_REPO/releases/$RELEASE_ID" -F draft=false -f make_latest=true --jq .html_url)"
-          state="$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '"\(.draft) \(.tag_name)"')"
-          [ "$state" = "false $RELEASE_TAG" ] || { echo "Unexpected release state after publishing: $state" >&2; exit 1; }
-          remote_commit="$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)"
-          [ "$remote_commit" = "$TAG_COMMIT" ] || { echo "Tag target changed during publication." >&2; exit 1; }
-          echo "Published $url" | tee -a "$GITHUB_STEP_SUMMARY"
+  publish_macos:
+    name: Publish verified macOS DMG
+    needs: [prepare, draft, macos]
+    permissions:
+      actions: read
+      contents: write
+    uses: ./.github/workflows/release-platform.yml
+    with:
+      release_tag: v${{ needs.prepare.outputs.version }}
+      tag_commit: ${{ needs.prepare.outputs.sha }}
+      release_id: ${{ needs.draft.outputs.release_id }}
+      platform: macos

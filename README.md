@@ -27,7 +27,7 @@ The SolidJS tab bar and Settings UIs are built automatically by the Tauri dev/bu
 
 ## Downloads
 
-Each GitHub Release from v0.0.8 on carries two assets:
+From v0.0.8 onward, a complete release carries two assets. A one-platform prerelease exposes the available installer while the other platform is pending or failed:
 
 - **Windows x64:** `GPT.Wrapper_<version>_x64-setup.exe`, the NSIS per-user installer (not code-signed; SmartScreen may ask for confirmation).
 - **macOS Apple Silicon (M1 or later, macOS 12+):** `GPT-Wrapper_<version>_aarch64.dmg`, signed with a Developer ID Application certificate, notarized by Apple and stapled. Open the DMG and drag **GPT Wrapper** to Applications; Gatekeeper opens it normally, without right-click → Open or removing quarantine. There is no Intel Mac build.
@@ -44,12 +44,12 @@ Release still closes the audio gate. Finishing and sending still require the pro
 
 `.github/workflows/release.yml` is the only workflow that creates or publishes a GitHub Release. It runs when a `vX.Y.Z` tag is pushed (three numeric parts without leading zeroes; `v0.0.8-beta` and similar are rejected):
 
-1. **prepare** — checks out the exact tag commit, runs the release script tests, requires the tag to equal the version in `package.json`, `package-lock.json` (root and `packages[""]`), `src-tauri/Cargo.toml`, the `gpt-wrapper` entry of `src-tauri/Cargo.lock` and `src-tauri/tauri.conf.json`, and fails by name if any of the six Apple secrets is missing.
-2. **draft** — creates one draft Release for the tag with generated release notes, or reuses the existing draft. A Release that is already published is never modified.
-3. **windows** and **macos** run in parallel from the same tag commit and only produce Actions artifacts (14 days): the Windows x64 NSIS installer (`npm ci`, `--locked`), and the Developer ID signed, notarized and stapled Apple Silicon DMG. The macOS job also runs the Node and Rust unit tests.
-4. **publish** — only when both builds succeeded: checks the exact asset set, confirms the tag still points at the same commit, attaches the two assets to the draft, verifies them and publishes the Release as latest.
+1. **prepare** — checks out the exact tag commit, runs release tests and verifies all five version files match the tag. It does not require the macOS signing secrets.
+2. **draft** — creates one draft for that tag or reuses an existing draft or one-platform prerelease. A fully published stable release is never changed.
+3. **windows** and **macos** build independently from the exact tag, retaining verified Actions artifacts for 14 days. Windows NSIS and the Developer ID signed, notarized, stapled Apple Silicon DMG keep the existing checks. Only the macOS job requires Apple secrets and runs Rust/Node regression tests.
+4. **publish_windows** and **publish_macos** depend only on their own successful build. The reusable release-platform workflow serializes short release mutations, verifies the exact tag and expected asset SHA-256/size, and never overwrites an uploaded asset. The first platform is a public prerelease (not latest); once both assets exist the same release becomes stable/latest.
 
-If any step fails, the Release stays an unpublished draft, which is not visible to the public.
+If neither platform succeeds, the release stays a draft. A failure or runner shortage on one platform does not block the other platform's downloads.
 
 To release a new version:
 
@@ -77,9 +77,9 @@ git push origin v0.0.9
 
 **Retry and recovery**
 
-- A failed job (for example a transient notarization or Stapler error): **Actions → Release → Re-run failed jobs**. The same draft is reused; assets from the earlier failed attempt are replaced, only inside that draft.
-- Or run **Actions → Release → Run workflow** with an *existing* tag (for example `v0.0.9`). The workflow checks out that tag's commit, not the branch you start it from, and stops if the tag moved.
-- Missing secrets, a rejected notarization or a failed platform build never publish anything. Fix the cause and retry as above. If a draft holds an unexpected asset, delete that asset (or the whole draft) on GitHub first; the next run creates a new draft if none exists.
+- A failed job (e.g. runner capacity or transient notarization): **Actions → Release → Re-run failed jobs**. The same draft or prerelease is reused; verified existing assets stay intact.
+- Or run **Actions → Release → Run workflow** on main with an existing tag, choosing all, windows, or macos. Build code is always checked out at the exact tag; publishing logic comes from the invoking workflow revision. A single missing platform can build without rebuilding the other.
+- Missing Apple secrets, rejected notarization or a failed build blocks only that platform. Unexpected, incomplete or conflicting uploaded assets fail closed; resolve manually, do not overwrite published assets.
 - If the code itself must change, do not move the tag: bump to the next version and tag again.
 
 **macOS signing secrets** (repository → Settings → Secrets and variables → Actions; same format as Pedelec). Their values are never stored in the repository or printed in logs:
@@ -95,7 +95,7 @@ git push origin v0.0.9
 
 The macOS job imports the certificate into a temporary keychain under `RUNNER_TEMP` with a random password, checks that `APPLE_SIGNING_IDENTITY` is in it, and writes the `.p8` to a restricted temporary file. A release-only Tauri config override (`scripts/release/tauri-release-config.cjs`) replaces only the ad-hoc `signingIdentity` with the Developer ID and checks that Hardened Runtime, the entitlement, bundle identifier, resources and minimum macOS 12.0 are unchanged. Tauri signs and notarizes the `.app`. An `xcrun` shim (`.github/scripts/xcrun` → `scripts/release/macos-stapler.cjs`) retries `stapler staple` up to three times and only succeeds after `stapler validate` passes. The workflow then checks the app: ARM64, `codesign --verify --deep --strict`, Developer ID authority, hardened runtime, secure timestamp, stapled ticket, `spctl --assess --type execute`, microphone entitlement, Info.plist and bundled resources. It notarizes the DMG with `notarytool submit --wait` (only `Accepted` passes), staples and validates it, assesses it with `spctl --assess --type open --context context:primary-signature`, and re-checks the app inside the mounted DMG. The keychain, certificate and API key are always removed and the original keychain list restored, including when a step fails.
 
-GitHub Actions must be enabled for the repository. Only the draft and publish jobs get `contents: write` through the built-in `GITHUB_TOKEN`; the build jobs are read-only and no extra release token is required.
+GitHub Actions must be enabled for the repository. Only the draft and per-platform publish jobs get `contents: write` through the built-in `GITHUB_TOKEN`; the build jobs are read-only and no extra release token is required.
 
 ## macOS (Apple Silicon) development and builds
 
