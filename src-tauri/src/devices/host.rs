@@ -1,4 +1,4 @@
-use super::transport::{runtime_step, RuntimePairing, RuntimeStep, Traffic};
+use super::transport::{RuntimePairing, RuntimeStep, Traffic};
 use super::{
     audio::{AudioFormat, Bridge, Codec},
     control::{Controls, Frame, Kind},
@@ -116,6 +116,7 @@ struct Peer {
     authenticated: bool,
     phase: String,
     runtime_ready: bool,
+    reported_online: bool,
     final_proof: Option<(String, String)>,
     seq: u32,
     last_state: Instant,
@@ -797,6 +798,7 @@ fn run(
                             authenticated: false,
                             phase: String::new(),
                             runtime_ready: false,
+                            reported_online: false,
                             final_proof: None,
                             seq: 0,
                             last_state: Instant::now(),
@@ -864,7 +866,7 @@ fn run(
                         p.codec = Codec::new(&key, &p.record.device, &p.dn, &p.hn);
                     }
                     if !p.authenticated {
-                        runtime_step(shared, &source, RuntimeStep::Authenticated);
+                        control.host_step(shared, &source, RuntimeStep::Authenticated);
                     }
                     p.authenticated = true;
                     let _ = control.send_to(
@@ -939,7 +941,7 @@ fn run(
                         continue;
                     }
                     if p.phase != fields[10] {
-                        runtime_step(shared, &source, RuntimeStep::Version);
+                        control.host_step(shared, &source, RuntimeStep::Version);
                     }
                     p.phase = fields[10].into();
                     let mut echo = fields.clone();
@@ -954,7 +956,7 @@ fn run(
                         && unhex(fields[7], 8).is_ok() =>
                 {
                     if p.final_proof.is_none() {
-                        runtime_step(shared, &source, RuntimeStep::FinalProof);
+                        control.host_step(shared, &source, RuntimeStep::FinalProof);
                     }
                     p.final_proof = Some((fields[6].into(), fields[7].into()));
                 }
@@ -1074,7 +1076,7 @@ fn run(
                     let switch_tab = frame.tab_transport();
                     if !switch_tab && frame.seq > p.seq {
                         if p.seq == 0 && frame.idle_management() {
-                            runtime_step(shared, &source, RuntimeStep::IdleState);
+                            control.host_step(shared, &source, RuntimeStep::IdleState);
                         }
                         p.seq = frame.seq;
                         p.last_state = received;
@@ -1427,6 +1429,16 @@ fn run(
             {
                 continue;
             }
+            // Only authenticated, fresh, durably paired BLE peers qualify for
+            // immediate recovery. GATT subscription alone grants nothing.
+            if !p.reported_online
+                && p.record.transport == Transport::Ble
+                && p.runtime_allowed(&records)
+                && p.last_state.elapsed() < Duration::from_secs(2)
+            {
+                control.mark_online(&p.endpoint);
+                p.reported_online = true;
+            }
             if p.last_g.elapsed() >= Duration::from_millis(400) {
                 p.hseq += 1;
                 p.last_g = Instant::now();
@@ -1680,6 +1692,7 @@ mod tests {
             authenticated: false,
             phase: "PAIRED".into(),
             runtime_ready: true,
+            reported_online: false,
             final_proof: None,
             seq: 0,
             last_state: now,

@@ -11,10 +11,37 @@ mod native;
 #[path = "ble_macos.rs"]
 mod native;
 pub(super) use native::{runtime_scan, RuntimeLink};
-pub use native::{scan, Apartment, Target};
+pub use native::{Apartment, Target};
+// Keep operator choice and physical confirmation out of automatic-stage latency.
+fn setup_stage<T>(
+    stage: &'static str,
+    action: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let at = std::time::Instant::now();
+    let result = action();
+    if super::transport::timing_enabled() {
+        eprintln!(
+            "[ble-setup] stage={stage} ok={} elapsed_ms={}",
+            result.is_ok(),
+            at.elapsed().as_millis()
+        );
+    }
+    result
+}
+
+pub fn scan() -> Result<Vec<Target>, String> {
+    setup_stage("scan", native::scan)
+}
+
 pub(super) static DISCOVERY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(super) static ENROLLING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+// Only called with observations eligible under the platform's regular
+// service/identity checks. None means the caller needs the full window.
+fn scan_complete(expected: Option<&str>, eligible: Option<&str>) -> bool {
+    expected.is_some() && expected == eligible
+}
 
 pub(super) type ReceivedFragment = (u8, std::time::Instant, Vec<u8>);
 
@@ -28,6 +55,7 @@ pub(super) enum NotificationFault {
 }
 
 pub(super) struct Inbox {
+    wake: std::sync::mpsc::Receiver<()>,
     control: std::sync::mpsc::Receiver<(std::time::Instant, Vec<u8>)>,
     audio:
         std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(std::time::Instant, Vec<u8>)>>>,
@@ -35,6 +63,7 @@ pub(super) struct Inbox {
 }
 #[derive(Clone)]
 pub(super) struct Notifications {
+    wake: std::sync::mpsc::SyncSender<()>,
     control: std::sync::mpsc::SyncSender<(std::time::Instant, Vec<u8>)>,
     audio:
         std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(std::time::Instant, Vec<u8>)>>>,
@@ -42,22 +71,36 @@ pub(super) struct Notifications {
 }
 impl Inbox {
     pub fn new() -> (Self, Notifications) {
+        let (signal, wake) = std::sync::mpsc::sync_channel(1);
         let (ct, control) = std::sync::mpsc::sync_channel(128);
         let audio = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let failed = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         (
             Self {
+                wake,
                 control,
                 audio: audio.clone(),
                 failed: failed.clone(),
             },
             Notifications {
+                wake: signal,
                 control: ct,
                 audio,
                 failed,
             },
         )
     }
+    // Only hints coalesce. Both queues and the sticky first fault remain
+    // authoritative. Preserve the existing poll bound for native status and
+    // host-side cancellation when there is no callback.
+    fn wait(&self) -> Result<(), String> {
+        use std::sync::mpsc::RecvTimeoutError;
+        match self.wake.recv_timeout(std::time::Duration::from_millis(2)) {
+            Ok(()) | Err(RecvTimeoutError::Timeout) => Ok(()),
+            Err(RecvTimeoutError::Disconnected) => Err("ble_runtime_disconnected".into()),
+        }
+    }
+
     pub fn receive(&self) -> Result<Option<ReceivedFragment>, String> {
         let fault = match self.failed.load(std::sync::atomic::Ordering::SeqCst) {
             0 => None,
@@ -106,12 +149,14 @@ impl Notifications {
                 queue.push_back((std::time::Instant::now(), bytes));
             }
         }
+        let _ = self.wake.try_send(());
     }
     pub fn fail(&self, reason: NotificationFault) {
         use std::sync::atomic::Ordering::SeqCst;
         let _ = self
             .failed
             .compare_exchange(0, reason as u8, SeqCst, SeqCst);
+        let _ = self.wake.try_send(());
     }
 }
 
@@ -132,15 +177,19 @@ impl Link {
     }
 
     pub fn connect(target: &Target) -> Result<Self, String> {
-        let _discovery = DISCOVERY.lock().map_err(|_| "ble_discovery_lock")?;
+        let _discovery = setup_stage("queue", || {
+            DISCOVERY.lock().map_err(|_| "ble_discovery_lock".into())
+        })?;
         ENROLLING.store(true, std::sync::atomic::Ordering::SeqCst);
-        let transport = native::Transport::connect(target)
+        let transport = setup_stage("open", || native::Transport::connect(target))
             .inspect_err(|_| ENROLLING.store(false, std::sync::atomic::Ordering::SeqCst))?;
         // Never retry a failed handshake on the same connection.
-        let cipher = negotiate(
-            |data| transport.exchange("prov-session", data),
-            random::<32>(),
-        )
+        let cipher = setup_stage("handshake", || {
+            negotiate(
+                |data| transport.exchange("prov-session", data),
+                random::<32>(),
+            )
+        })
         .inspect_err(|_| ENROLLING.store(false, std::sync::atomic::Ordering::SeqCst))?;
         Ok(Self {
             transport: Some(transport),
@@ -287,6 +336,49 @@ fn negotiate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notification_bursts_and_faults_reach_the_reader() {
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+        let (inbox, notify) = Inbox::new();
+        let (trigger, send) = std::sync::mpsc::sync_channel(1);
+        let producer = thread::spawn(move || {
+            for seq in 0..100u8 {
+                send.recv().unwrap();
+                notify.push(2, vec![seq]);
+                notify.push(1, vec![seq]);
+            }
+            send.recv().unwrap();
+            notify.fail(NotificationFault::Disconnected);
+            notify.fail(NotificationFault::Overflow);
+        });
+        let mut elapsed = Vec::new();
+        for seq in 0..100u8 {
+            let start = Instant::now();
+            trigger.send(()).unwrap();
+            let mut received = [0; 2];
+            while received != [1, 1] {
+                inbox.wait().unwrap();
+                while let Some((kind, _, bytes)) = inbox.receive().unwrap() {
+                    assert_eq!(bytes, [seq]);
+                    received[(kind - 1) as usize] += 1;
+                }
+                assert!(start.elapsed() < Duration::from_secs(2));
+            }
+            elapsed.push(start.elapsed().as_micros());
+        }
+        trigger.send(()).unwrap();
+        producer.join().unwrap();
+        inbox.wait().unwrap();
+        assert_eq!(inbox.receive().unwrap_err(), "ble_runtime_disconnected");
+        elapsed.sort_unstable();
+        eprintln!(
+            "synthetic notify n=100 p50_us={} p95_us={}",
+            elapsed[49], elapsed[94]
+        );
+    }
     fn fixture() -> serde_json::Value {
         serde_json::from_str(include_str!("../../tests/fixtures/security1.json")).unwrap()
     }

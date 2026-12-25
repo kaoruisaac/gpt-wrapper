@@ -140,13 +140,18 @@ fn diagnostic() -> bool {
 
 pub fn scan() -> Result<Vec<Target>, String> {
     let _guard = super::DISCOVERY.lock().map_err(|_| "ble_discovery_lock")?;
-    scan_named(false, Duration::from_secs(5), &|| true)
+    scan_named(false, None, Duration::from_secs(5), &|| true)
 }
-pub fn runtime_scan(duration: Duration, active: &dyn Fn() -> bool) -> Result<Vec<Target>, String> {
-    scan_named(true, duration, active)
+pub fn runtime_scan(
+    expected: Option<&str>,
+    duration: Duration,
+    active: &dyn Fn() -> bool,
+) -> Result<Vec<Target>, String> {
+    scan_named(true, expected, duration, active)
 }
 fn scan_named(
     runtime_mode: bool,
+    expected: Option<&str>,
     duration: Duration,
     active: &dyn Fn() -> bool,
 ) -> Result<Vec<Target>, String> {
@@ -187,7 +192,9 @@ fn scan_named(
                     advertised.extend(adv.ServiceUuids()?);
                     advertised.contains(&RUNTIME_SERVICE)
                 } else {
-                    adv.ServiceUuids()?.into_iter().any(|uuid| uuid == RUNTIME_SERVICE)
+                    adv.ServiceUuids()?
+                        .into_iter()
+                        .any(|uuid| uuid == RUNTIME_SERVICE)
                 };
                 if match_name || has_uuid {
                     let address = a.BluetoothAddress()?;
@@ -216,6 +223,18 @@ fn scan_named(
     if start.is_ok() {
         let began = std::time::Instant::now();
         while active() && began.elapsed() < duration {
+            // Inspect the same per-address/type report used below. Always stop
+            // outside the callback and without holding the reports lock.
+            if expected.is_some()
+                && found.lock().is_ok_and(|reports| {
+                    reports.values().any(|report| {
+                        report.runtime_uuid
+                            && super::scan_complete(expected, report.name.as_deref())
+                    })
+                })
+            {
+                break;
+            }
             thread::sleep(Duration::from_millis(40));
         }
     }
@@ -686,6 +705,7 @@ impl RuntimeLink {
             return Err("ble_runtime_session_cannot_maintain".into());
         }
         win_at("runtime_maintain", session.SetMaintainConnection(true))?;
+        step(RuntimeStep::DeviceOpen);
         let discovery_started = std::time::Instant::now();
         let mut total_service_count = None;
         let mut runtime_match_count = 0;
@@ -743,7 +763,12 @@ impl RuntimeLink {
             });
         eprintln!("[esp32-pairing] ble_runtime discovery generation={generation} attempt={attempt} strategy=all_uncached total_service_count={total_service_count:?} runtime_match_count={runtime_match_count} status={discovery_status:?} hresult={hresult} elapsed_ms={} outcome={outcome}", discovery_started.elapsed().as_millis());
         if diagnostic {
-            let uuids: Vec<_> = link.owner.services.iter().map(|service| service.Uuid()).collect();
+            let uuids: Vec<_> = link
+                .owner
+                .services
+                .iter()
+                .map(|service| service.Uuid())
+                .collect();
             eprintln!("[esp32-ble] winrt_gatt generation={generation} discovered={uuids:?}");
         }
         let service = &link.owner.services[selected?];
@@ -896,7 +921,10 @@ impl RuntimeLink {
             return Err("ble_runtime_device_disconnected".into());
         }
         if diagnostic {
-            eprintln!("[esp32-ble] winrt_session_active generation={generation} elapsed_ms={}", began.elapsed().as_millis());
+            eprintln!(
+                "[esp32-ble] winrt_session_active generation={generation} elapsed_ms={}",
+                began.elapsed().as_millis()
+            );
         }
         step(RuntimeStep::SessionActive);
         Ok(link)
@@ -909,6 +937,9 @@ impl RuntimeLink {
             .ok_or("ble_session_missing")?
             .MaxPduSize())?
         .saturating_sub(3) as usize)
+    }
+    pub fn wait(&self) -> Result<(), String> {
+        self.inbox.wait()
     }
     pub fn receive(&self) -> Result<Option<super::ReceivedFragment>, String> {
         if win(self.owner.device.ConnectionStatus())?

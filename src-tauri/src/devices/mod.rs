@@ -1816,6 +1816,46 @@ mod tests {
     }
 
     #[test]
+    fn settings_select_alternates_ble_and_wifi_without_old_session_or_open_gate() {
+        let mut f = fixture();
+        f.engine.wizard = None;
+        f.engine.candidate = None;
+        let mut data = f.engine.store.data.clone();
+        data.candidates.clear();
+        let wifi = "AABBCCDDEEFF";
+        let ble = "112233445566";
+        let mut other = data.pairs[wifi].clone();
+        other.device = ble.into();
+        other.transport = Transport::Ble;
+        other.ssid.clear();
+        data.pairs.insert(ble.into(), other);
+        data.selected = Some(wifi.into());
+        f.engine.store.save(data).unwrap();
+        f.engine.restore_host();
+        for (rev, next) in [ble, wifi].into_iter().cycle().take(20).enumerate() {
+            let old = f.engine.store.data.selected.clone().unwrap();
+            {
+                let mut h = f.engine.host.lock().unwrap();
+                h.runtime.selected = Some(old.clone());
+                h.runtime.cancelled = false;
+                h.sessions.insert(old, ("dn".into(), "hn".into()));
+                h.bridge.lock().unwrap().gate = true;
+            }
+            let snapshot = f.engine.action(Action {
+                op: "select".into(),
+                wizard_id: None,
+                expected_revision: rev as u64,
+                args: json!({"id": next}),
+            }).unwrap();
+            assert_eq!(snapshot.selected_id.as_deref(), Some(next));
+            let h = f.engine.host.lock().unwrap();
+            assert!(h.runtime.cancelled && h.sessions.is_empty());
+            assert!(!h.bridge.lock().unwrap().gate);
+            assert_eq!(h.records[next].transport, if next == wifi { Transport::Wifi } else { Transport::Ble });
+        }
+    }
+
+    #[test]
     fn switching_and_forgetting_cancel_before_persisting_and_never_fail_over() {
         let mut f = fixture();
         f.engine.wizard = None;

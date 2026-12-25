@@ -69,13 +69,18 @@ pub struct Target {
 
 pub fn scan() -> Result<Vec<Target>, String> {
     let _guard = super::DISCOVERY.lock().map_err(|_| "ble_discovery_lock")?;
-    scan_named(false, Duration::from_secs(5), &|| true)
+    scan_named(false, None, Duration::from_secs(5), &|| true)
 }
-pub fn runtime_scan(duration: Duration, active: &dyn Fn() -> bool) -> Result<Vec<Target>, String> {
-    scan_named(true, duration, active)
+pub fn runtime_scan(
+    expected: Option<&str>,
+    duration: Duration,
+    active: &dyn Fn() -> bool,
+) -> Result<Vec<Target>, String> {
+    scan_named(true, expected, duration, active)
 }
 fn scan_named(
     runtime_mode: bool,
+    expected: Option<&str>,
     duration: Duration,
     active: &dyn Fn() -> bool,
 ) -> Result<Vec<Target>, String> {
@@ -85,7 +90,7 @@ fn scan_named(
             return Err("ble_unavailable_check_bluetooth_and_permissions".into());
         }
         if runtime_mode {
-            return observed_runtime_scan(adapter, duration, active).await;
+            return observed_runtime_scan(adapter, expected, duration, active).await;
         }
         // Keep CoreBluetooth peripheral identities used by live runtime links.
         bounded("scan_start", adapter.start_scan(ScanFilter::default())).await?;
@@ -173,6 +178,7 @@ impl Observation {
 
 async fn observed_runtime_scan(
     adapter: &Adapter,
+    expected: Option<&str>,
     duration: Duration,
     active: &dyn Fn() -> bool,
 ) -> Result<Vec<Target>, String> {
@@ -210,9 +216,19 @@ async fn observed_runtime_scan(
                             name.starts_with("GPTW_BLE_") || name.starts_with("PROV_GPT_")
                         });
                     if seen.contains_key(&id) || (related && seen.len() < 64) {
-                        seen.entry(id)
-                            .or_insert_with(|| Observation::new(epoch))
-                            .record(at, name, services);
+                        let observation = seen
+                            .entry(id.clone())
+                            .or_insert_with(|| Observation::new(epoch));
+                        observation.record(at, name, services);
+                        // Never finish on the name alone, a cached identity or another
+                        // peripheral's service. Still stop and revalidate after the loop.
+                        if super::scan_complete(
+                            expected,
+                            observation.runtime().map(|(name, _)| name),
+                        ) && adapter.peripheral(&id).await.is_ok()
+                        {
+                            break;
+                        }
                     }
                 }
                 CentralEvent::DeviceDisconnected(id) => {
@@ -424,6 +440,7 @@ impl RuntimeLink {
             }
             link.owns_connection = true;
             link.operation("runtime_connect", link.peripheral.connect(), active).await?;
+            step(RuntimeStep::DeviceOpen);
             let (write, control, audio) = discover_runtime_roles(
                 |round| {
                     let link = &link;
@@ -496,6 +513,9 @@ impl RuntimeLink {
         self.check()?;
         // CoreBluetooth owns MTU/PHY negotiation; never force a hypothetical 247-byte MTU.
         Ok(self.peripheral.mtu().saturating_sub(3) as usize)
+    }
+    pub fn wait(&self) -> Result<(), String> {
+        self.inbox.wait()
     }
     pub fn receive(&self) -> Result<Option<super::ReceivedFragment>, String> {
         self.check()?;
@@ -704,10 +724,21 @@ mod tests {
         );
         current.record(epoch, Some("GPTW_BLE_123456".into()), vec![]);
         assert!(current.runtime().is_none());
+        let wanted = Some("GPTW_BLE_123456");
+        let complete = |obs: &Observation| {
+            super::super::scan_complete(wanted, obs.runtime().map(|(name, _)| name))
+        };
+        assert!(!complete(&current));
+        let mut other = Observation::new(epoch);
+        other.record(epoch, None, vec![RUNTIME_SERVICE]);
+        assert!(!complete(&other));
+        other.record(epoch, Some("GPTW_BLE_654321".into()), vec![]);
+        assert!(!complete(&other));
         current.record(epoch, None, vec![SERVICE]);
         assert!(current.runtime().is_none());
         current.record(epoch, None, vec![RUNTIME_SERVICE]);
         assert_eq!(current.runtime(), Some(("GPTW_BLE_123456", epoch)));
+        assert!(complete(&current));
         current.record(epoch, Some("PROV_GPT_123456".into()), vec![SERVICE]);
         assert!(current.runtime().is_none());
     }
