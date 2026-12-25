@@ -34,22 +34,15 @@
 
   // Send never depends on the provider's composer markup or contents.
   // Dot/Chat can expose different input structures and use the same button.
-  const findAriaButton = (root, labels) =>
-    [...root.querySelectorAll("button[aria-label]")].find(
-      (button) => visible(button) && labels.includes(aria(button))
-    );
-  const sendButton = () =>
-    findAriaButton(document, CONTROL_LABELS.send) ||
-    findAriaButton(document, ["傳送訊息", "Send message", "Send prompt"]);
+  const ariaButtons = (root) => [...root.querySelectorAll("button[aria-label]")];
+  const findAriaButton = (candidates, labels) =>
+    candidates.find((button) => labels.includes(aria(button)) && visible(button));
+  const sendButton = (candidates = ariaButtons(document)) =>
+    findAriaButton(candidates, CONTROL_LABELS.send) ||
+    findAriaButton(candidates, ["傳送訊息", "Send message", "Send prompt"]);
   const sendReady = (button) =>
     !!button && visible(button) && button.isConnected !== false &&
     !button.disabled && button.getAttribute("aria-disabled") !== "true";
-
-  // Other status controls retain their existing composer-first lookup.
-  const matchingAriaButton = (labels) => {
-    const form = composer()?.closest("form");
-    return (form && findAriaButton(form, labels)) || findAriaButton(document, labels);
-  };
 
   const startStatusObserver = () => {
     let lastStatus = null;
@@ -58,8 +51,15 @@
       // Dot may keep a visible Send button even when its composer is empty.
       // Use the same control lookup as Explicit Submit, but only show Send
       // (blue) when the button is enabled; otherwise consider Voice or fallback.
+      // Reuse only within this synchronous update. A later mutation or Submit
+      // must observe the new DOM. Stop and Voice keep form-first priority.
+      const form = composer()?.closest("form");
+      const local = form && ariaButtons(form);
+      const all = ariaButtons(document);
+      const matchingAriaButton = (labels) =>
+        (local && findAriaButton(local, labels)) || findAriaButton(all, labels);
       const status = matchingAriaButton(CONTROL_LABELS.stop) ? "working" :
-        sendReady(sendButton()) ? "send" :
+        sendReady(sendButton(all)) ? "send" :
         matchingAriaButton(CONTROL_LABELS.voice) ? "voice" : "fallback";
       if (status === lastStatus) return;
       // Shared host bridge: WebView2 (Windows) or WKScriptMessageHandler

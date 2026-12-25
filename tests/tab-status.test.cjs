@@ -9,6 +9,7 @@ function harness(channel = true) {
   const labels = [];
   const sent = [];
   const timers = [];
+  let geometry = 0, queries = 0;
   let observe;
   let fail = false;
   const button = (control) => {
@@ -18,7 +19,7 @@ function harness(channel = true) {
       disabled,
       getAttribute: (name) => name === "aria-label" ? label
         : name === "aria-disabled" ? ariaDisabled : null,
-      getBoundingClientRect: () => ({ width: visible ? 10 : 0, height: visible ? 10 : 0 }),
+      getBoundingClientRect() { geometry++; return { width: visible ? 10 : 0, height: visible ? 10 : 0 }; },
     };
   };
   const document = {
@@ -26,7 +27,7 @@ function harness(channel = true) {
     documentElement: {},
     addEventListener: () => {},
     querySelector: () => null,
-    querySelectorAll: (selector) => selector.startsWith("button") ? labels.map(button) : [],
+    querySelectorAll(selector) { queries++; return selector.startsWith("button") ? labels.map(button) : []; },
   };
   const webview = { postMessage(value) { if (fail) throw new Error("delivery failed"); sent.push(value); } };
   const window = {
@@ -46,7 +47,7 @@ function harness(channel = true) {
     console: { debug: () => {} },
   });
   return {
-    labels, sent, window,
+    labels, sent, window, counts: () => ({ geometry, queries }),
     setFail: (value) => { fail = value; },
     change(...next) {
       labels.splice(0, labels.length, ...next);
@@ -125,4 +126,15 @@ retry.setFail(false);
 retry.change("Send");
 assert.deepEqual(retry.sent.map((raw) => JSON.parse(raw).status), ["fallback", "send"]);
 
+// One invocation-local snapshot. Unrelated buttons must never force layout.
+const large = harness();
+const before = large.counts();
+const unrelated = Array.from({ length: 200 }, (_, i) => "action-" + i);
+large.change(...unrelated);
+assert.equal(large.counts().geometry - before.geometry, 0);
+assert.equal(large.counts().queries - before.queries, 1);
+large.change(...unrelated, { label: "Send", visible: false }, " Send prompt ");
+large.change(...unrelated, { label: "Send", disabled: true }, "Send prompt", "聽寫");
+large.change(...unrelated, "Stop");
+assert.deepEqual(large.sent.map((raw) => JSON.parse(raw).status), ["fallback", "send", "voice", "working"]);
 console.log("tab status adapter tests passed");
