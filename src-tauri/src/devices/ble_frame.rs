@@ -12,6 +12,7 @@ struct Pending {
     at: Instant,
     total: usize,
     count: usize,
+    received: usize,
     parts: BTreeMap<usize, Vec<u8>>,
 }
 #[derive(Default)]
@@ -97,11 +98,15 @@ impl Decoder {
             self.drops += 1;
             return None;
         }
-        *high = (*high).max(id);
-        self.retired
-            .retain(|(kind, id), _| self.highest[*kind as usize].saturating_sub(*id) < 256);
-        self.pending
-            .retain(|(kind, id), _| self.highest[*kind as usize].saturating_sub(*id) < 256);
+        // Fragments of the same frame share a high-water mark. Rewalk the
+        // replay window only when it can actually have advanced.
+        if id > *high {
+            *high = id;
+            self.retired
+                .retain(|(kind, id), _| self.highest[*kind as usize].saturating_sub(*id) < 256);
+            self.pending
+                .retain(|(kind, id), _| self.highest[*kind as usize].saturating_sub(*id) < 256);
+        }
         if !self.pending.contains_key(&key) && self.pending.len() >= 4 {
             self.drops += 1;
             return None;
@@ -110,28 +115,33 @@ impl Decoder {
             at: now,
             total,
             count,
+            received: 0,
             parts: BTreeMap::new(),
         });
         if p.total != total
             || p.count != count
             || p.parts.contains_key(&index)
-            || p.parts.values().map(Vec::len).sum::<usize>() + packet.len() - HEADER > total
+            || p.received + packet.len() - HEADER > total
         {
             self.pending.remove(&key);
             self.retired.insert(key, now);
             self.drops += 1;
             return None;
         }
+        p.received += packet.len() - HEADER;
         p.parts.insert(index, packet[HEADER..].to_vec());
         if p.parts.len() != count {
             return None;
         }
         let p = self.pending.remove(&key)?;
         self.retired.insert(key, now);
-        let data: Vec<u8> = p.parts.into_values().flatten().collect();
-        if data.len() != total {
+        if p.received != total {
             self.drops += 1;
             return None;
+        }
+        let mut data = Vec::with_capacity(total);
+        for part in p.parts.into_values() {
+            data.extend_from_slice(&part);
         }
         Some((kind, data))
     }
@@ -139,6 +149,38 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_ble_audio_and_control_reassemble_without_loss() {
+        use super::super::audio::ADPCM_PACKET;
+        for payload in [20, 182, 244] {
+            let mut decoder = Decoder::default();
+            let audio = vec![9; ADPCM_PACKET];
+            let control = b"P6|simulated-control";
+            let mut times = Vec::new();
+            for id in 1..=500 {
+                let mut fragments = encode(AUDIO, id, &audio, payload).unwrap();
+                let commands = encode(CONTROL, id, control, payload).unwrap();
+                let start = Instant::now();
+                let last = fragments.pop().unwrap();
+                for part in fragments {
+                    assert!(decoder.receive(&part, start).is_none());
+                }
+                let event = commands
+                    .iter()
+                    .filter_map(|part| decoder.receive(part, start))
+                    .collect::<Vec<_>>();
+                assert_eq!(event, vec![(CONTROL, control.to_vec())]);
+                assert_eq!(decoder.receive(&last, start), Some((AUDIO, audio.clone())));
+                times.push(start.elapsed().as_nanos());
+            }
+            assert_eq!(decoder.drops, 0);
+            times.sort_unstable();
+            eprintln!(
+                "synthetic BTF payload={payload} n=500 p50_ns={} p95_ns={}",
+                times[249], times[474]
+            );
+        }
+    }
     #[test]
     fn mtu_and_order_and_duplicates() {
         use super::super::audio::{ADPCM_PACKET, PCM_PACKET};

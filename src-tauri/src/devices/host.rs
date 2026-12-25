@@ -34,7 +34,7 @@ pub struct Evidence {
 pub struct HostState {
     pub interruption: Option<String>,
     pub retry: bool,
-    pub records: HashMap<String, Record>,
+    pub records: Arc<HashMap<String, Record>>,
     pub evidence: HashMap<String, Evidence>,
     pub error: Option<String>,
     pub ready: bool,
@@ -48,6 +48,14 @@ pub struct HostState {
     pub runtime: Runtime,
     pub sessions: HashMap<String, (String, String)>,
 }
+impl HostState {
+    // The host holds one immutable view per receive cycle. Only settings
+    // changes need to copy records while such a view is still in use.
+    pub(super) fn records_mut(&mut self) -> &mut HashMap<String, Record> {
+        Arc::make_mut(&mut self.records)
+    }
+}
+
 #[derive(Default)]
 struct RawWire {
     offered: bool,
@@ -1647,6 +1655,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn receive_snapshot_is_shared_and_isolated_from_transport_changes() {
+        let mut host = HostState::default();
+        let record = paired_record();
+        let id = record.device.clone();
+        host.records_mut().insert(id.clone(), record);
+        let current = host.records.clone();
+        assert!(Arc::ptr_eq(&current, &host.records));
+        host.records_mut().get_mut(&id).unwrap().transport = Transport::Ble;
+        assert_eq!(current[&id].transport, Transport::Wifi);
+        assert_eq!(host.records[&id].transport, Transport::Ble);
+        host.records_mut().clear();
+        assert!(host.records.is_empty());
+        assert_eq!(current.len(), 1);
+    }
+
     fn peer(record: Record, now: Instant) -> Peer {
         Peer {
             record,
@@ -2052,7 +2076,7 @@ mod tests {
             ready: true,
             ..HostState::default()
         };
-        host.records.insert(device.clone(), record);
+        host.records_mut().insert(device.clone(), record);
         assert!(!request.allowed(&host, true, 3));
         host.runtime.selected = Some(device.clone());
         let bridge = Arc::clone(&host.bridge);
@@ -2064,9 +2088,9 @@ mod tests {
         host.runtime.invalidate += 1;
         assert!(!request.allowed(&host, true, 3));
         host.runtime.invalidate -= 1;
-        host.records.get_mut(&device).unwrap().state = PairState::Quarantined;
+        host.records_mut().get_mut(&device).unwrap().state = PairState::Quarantined;
         assert!(!request.allowed(&host, true, 3));
-        host.records.get_mut(&device).unwrap().state = PairState::Paired;
+        host.records_mut().get_mut(&device).unwrap().state = PairState::Paired;
         drop(session);
         assert!(!request.allowed(&host, true, 3));
         assert!(bridge.lock().unwrap().gate);

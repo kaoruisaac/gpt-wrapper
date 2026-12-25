@@ -232,7 +232,8 @@ impl Devices {
             .pairs
             .iter()
             .map(|(id, r)| (id.clone(), r.clone()))
-            .collect();
+            .collect::<std::collections::HashMap<_, _>>()
+            .into();
         let stop = Arc::new(AtomicBool::new(false));
         host.lock().map_err(|_| "host_lock")?.runtime.selected = store.data.selected.clone();
         let bridge = host.lock().map_err(|_| "host_lock")?.bridge.clone();
@@ -350,7 +351,7 @@ impl Devices {
         }
         if let Ok(mut e) = self.engine.try_lock() {
             e.link = None;
-            e.host.lock().ok().map(|mut h| h.records.clear());
+            e.host.lock().ok().map(|mut h| h.records_mut().clear());
         }
     }
 }
@@ -419,7 +420,7 @@ impl Engine {
         }
         let history = self.host.lock().ok().and_then(|mut h| {
             let c = self.candidate.as_ref()?;
-            h.records.remove(&c.device);
+            h.records_mut().remove(&c.device);
             h.evidence.remove(&c.device);
             if let Some(worker) = &h.ble_discovery_worker {
                 worker.unpark();
@@ -774,7 +775,7 @@ impl Engine {
                 self.host
                     .lock()
                     .map_err(|_| "host_lock")?
-                    .records
+                    .records_mut()
                     .insert(device, c);
                 self.commit_candidate(dn, hn)?;
                 // End setup before scanning runtime; existing peers continue in their own workers.
@@ -853,7 +854,7 @@ impl Engine {
                     self.host
                         .lock()
                         .map_err(|_| "host_lock")?
-                        .records
+                        .records_mut()
                         .insert(device, r.clone());
                     self.candidate = Some(r);
                 } else {
@@ -867,7 +868,7 @@ impl Engine {
                     self.host
                         .lock()
                         .map_err(|_| "host_lock")?
-                        .records
+                        .records_mut()
                         .insert(c.device.clone(), c.clone());
                 }
                 self.setup("HOST_CONFIG", json!({"controlPort":3335,"audioPort":3333}))?;
@@ -937,7 +938,7 @@ impl Engine {
                 self.host
                     .lock()
                     .map_err(|_| "host_lock")?
-                    .records
+                    .records_mut()
                     .insert(c.device.clone(), c.clone());
                 self.setup("HOST_CONFIG", json!({"controlPort":3335,"audioPort":3333}))?;
                 self.stage("discovering");
@@ -1078,7 +1079,8 @@ impl Engine {
                 .pairs
                 .iter()
                 .map(|(id, r)| (id.clone(), r.clone()))
-                .collect();
+                .collect::<std::collections::HashMap<_, _>>()
+                .into();
             h.evidence.clear();
         }
     }
@@ -1233,7 +1235,7 @@ impl Engine {
                     } else {
                         None
                     };
-                    h.records.insert(r.device.clone(), r);
+                    h.records_mut().insert(r.device.clone(), r);
                     if h.runtime.selected != self.store.data.selected {
                         h.runtime.selected = self.store.data.selected.clone();
                         h.runtime.invalidate += 1;
@@ -1558,7 +1560,7 @@ mod tests {
                     _ => {}
                 }
                 h.runtime.selected = Some(r.device.clone());
-                h.records.insert(r.device.clone(), r.clone());
+                h.records_mut().insert(r.device.clone(), r.clone());
                 if failure != 8 { h.evidence.insert(r.device.clone(), p); }
                 // Match the persisted transport used by Settings.
                 drop(h);
@@ -1586,7 +1588,7 @@ mod tests {
         let r = f.engine.store.data.pairs.values().next().unwrap().clone();
         let mut p = evidence();
         p.pair_id = r.pair_id.clone();
-        h.records.insert(r.device.clone(), r.clone());
+        h.records_mut().insert(r.device.clone(), r.clone());
         h.evidence.insert(r.device.clone(), p);
         let status = |h: &host::HostState| {
             let (selected, online, audio, _) = indicator_inputs(h);
