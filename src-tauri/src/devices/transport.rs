@@ -1,4 +1,8 @@
 //! Native transports terminate at this boundary; the Host state machine is shared.
+mod discovery;
+pub(super) fn timing_enabled() -> bool {
+    discovery::timing()
+}
 use super::{
     audio::AudioFormat,
     ble,
@@ -7,6 +11,7 @@ use super::{
     store::{Record, Transport},
     wire::*,
 };
+use discovery::{Attempt, Schedule, Window};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::{
@@ -69,6 +74,7 @@ pub(super) enum RuntimeStep {
     Scanning,
     Advertisement,
     Connecting,
+    DeviceOpen,
     Service,
     Characteristics,
     ControlSubscribed,
@@ -322,6 +328,7 @@ fn grant_sequence(packet: &[u8]) -> Option<u32> {
 
 struct Route {
     generation: u64,
+    attempt: Arc<Attempt>,
     send: Outbound,
     failure: Arc<Mutex<Option<String>>>,
     grants: GrantSends,
@@ -424,14 +431,20 @@ impl Mux {
             if let Ok(mut h) = shared.lock() {
                 h.ble_discovery_worker = Some(thread::current());
             }
+            let mut windows = HashMap::<String, Window>::new();
+            // At most one loss per live route before this manager scans again.
+            let (lost_tx, losses) = mpsc::channel::<(String, Instant)>();
             let mut priority = None;
             let mut retry_candidate_at = Instant::now();
-            let mut delay = 5u64;
-            let mut next = Instant::now();
+            let mut schedule = Schedule::immediate(Instant::now());
             while !stop.load(Ordering::SeqCst) && manager_lifetime.load(Ordering::SeqCst) {
-                if manager_wake.swap(false, Ordering::SeqCst) {
-                    next = Instant::now();
-                    delay = 5;
+                let mut recover = false;
+                for (device, detected) in losses.try_iter() {
+                    windows.insert(device, Window::new(detected, "reconnect"));
+                    recover = true;
+                }
+                if manager_wake.swap(false, Ordering::SeqCst) || recover {
+                    schedule = Schedule::immediate(Instant::now());
                 }
                 let focus = || {
                     shared.lock().ok().and_then(|h| {
@@ -447,21 +460,25 @@ impl Mux {
                 };
                 let pairing = focus();
                 if pairing != priority {
+                    if let Some((id, deadline)) = &pairing {
+                        windows.insert(
+                            id.clone(),
+                            Window::new(*deadline - BLE_PAIRING_WINDOW, "pairing"),
+                        );
+                    }
                     priority = pairing.clone();
                     retry_candidate_at = Instant::now();
-                    next = retry_candidate_at;
-                    delay = 5;
+                    schedule = Schedule::immediate(retry_candidate_at);
                 }
                 let candidate_missing = pairing
                     .as_ref()
                     .is_some_and(|(id, _)| !all_routes.lock().is_ok_and(|m| m.contains_key(id)));
-                let next_scan = if candidate_missing {
-                    retry_candidate_at
-                } else {
-                    next
-                };
-                if Instant::now() < next_scan || ble::ENROLLING.load(Ordering::SeqCst) {
-                    thread::park_timeout(Duration::from_millis(100));
+                if let Some(wait) = schedule.wait(
+                    candidate_missing.then_some(retry_candidate_at),
+                    ble::ENROLLING.load(Ordering::SeqCst),
+                    Instant::now(),
+                ) {
+                    thread::park_timeout(wait);
                     continue;
                 }
                 let records = shared
@@ -478,6 +495,7 @@ impl Mux {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
+                windows.retain(|id, _| records.iter().any(|r| &r.device == id));
                 if let Ok(mut routes) = all_routes.lock() {
                     for (id, route) in routes.iter_mut() {
                         if !records.iter().any(|record| &record.device == id) {
@@ -487,14 +505,14 @@ impl Mux {
                 }
                 if records.is_empty() {
                     thread::park_timeout(Duration::from_millis(100));
-                    next = Instant::now() + Duration::from_secs(1);
+                    schedule.next = Instant::now() + Duration::from_secs(1);
                     continue;
                 }
                 if records
                     .iter()
                     .all(|r| all_routes.lock().is_ok_and(|m| m.contains_key(&r.device)))
                 {
-                    next = Instant::now() + Duration::from_secs(1);
+                    schedule.next = Instant::now() + Duration::from_secs(1);
                     continue;
                 }
                 let Ok(_scan) = ble::DISCOVERY.try_lock() else {
@@ -509,7 +527,39 @@ impl Mux {
                         }
                     }
                 }
+                // Take one snapshot so a route lost during scanning cannot be
+                // reopened from an unrelated scan before its loss is consumed.
+                let missing: Vec<_> = {
+                    let Ok(routes) = all_routes.lock() else { break };
+                    // A retirement may race the wake check above. Losses are
+                    // published before removal while holding this same lock.
+                    if let Ok((id, detected)) = losses.try_recv() {
+                        windows.insert(id, Window::new(detected, "reconnect"));
+                        schedule = Schedule::immediate(Instant::now());
+                        continue;
+                    }
+                    records
+                        .into_iter()
+                        .filter(|r| candidate.is_none_or(|(id, _)| *id == r.device))
+                        .filter(|r| !routes.contains_key(&r.device))
+                        .collect()
+                };
+                if missing.is_empty() {
+                    continue;
+                }
+                let scan = Instant::now();
+                for r in &missing {
+                    windows
+                        .entry(r.device.clone())
+                        .or_insert_with(|| Window::new(scan, "initial"));
+                }
+                let expected = Window::target(
+                    missing
+                        .iter()
+                        .map(|r| (r.device.as_str(), &windows[&r.device])),
+                );
                 let targets = ble::runtime_scan(
+                    expected.as_deref(),
                     Duration::from_secs(if candidate.is_some() { 2 } else { 5 }),
                     &|| {
                         manager_lifetime.load(Ordering::SeqCst)
@@ -523,6 +573,25 @@ impl Mux {
                     },
                 );
                 drop(_scan);
+                if discovery::timing() {
+                    let outcome = match &targets {
+                        Err(_) => "error",
+                        Ok(list)
+                            if missing.iter().any(|r| {
+                                list.iter()
+                                    .any(|t| t.name == format!("GPTW_BLE_{}", &r.device[6..]))
+                            }) =>
+                        {
+                            "match"
+                        }
+                        Ok(_) => "miss",
+                    };
+                    eprintln!(
+                        "[ble-scan] outcome={outcome} elapsed_ms={} targeted={}",
+                        scan.elapsed().as_millis(),
+                        expected.is_some()
+                    );
+                }
                 if candidate.is_some() {
                     let retry_ms = if cfg!(target_os = "macos") {
                         shared
@@ -559,16 +628,10 @@ impl Mux {
                         }
                     }
                     Ok(targets) => {
-                        for r in records {
+                        for r in missing {
                             if stop.load(Ordering::SeqCst) || ble::ENROLLING.load(Ordering::SeqCst)
                             {
                                 break;
-                            }
-                            if candidate.is_some_and(|(id, _)| id != &r.device) {
-                                continue;
-                            }
-                            if all_routes.lock().is_ok_and(|m| m.contains_key(&r.device)) {
-                                continue;
                             }
                             // Name is only a bounded candidate filter; signed pair-key proof authenticates it.
                             let name = format!("GPTW_BLE_{}", &r.device[6..]);
@@ -586,6 +649,14 @@ impl Mux {
                             }
                             static GENERATION: AtomicU64 = AtomicU64::new(1);
                             let generation = GENERATION.fetch_add(1, Ordering::SeqCst);
+                            let clock = Arc::new(
+                                windows
+                                    .get_mut(&r.device)
+                                    .expect("missing device window")
+                                    .start(scan, generation),
+                            );
+                            clock.step(RuntimeStep::Advertisement);
+                            let lost_tx = lost_tx.clone();
                             let alive = Arc::new(AtomicBool::new(true));
                             let mut target = matching[0].clone();
                             let mut attempt = 0;
@@ -615,6 +686,7 @@ impl Mux {
                                     r.device.clone(),
                                     Route {
                                         generation,
+                                        attempt: clock.clone(),
                                         send: receive.clone(),
                                         failure: writer_failure.clone(),
                                         grants: grants.clone(),
@@ -630,6 +702,7 @@ impl Mux {
                             let tx = tx.clone();
                             let atx = atx.clone();
                             thread::spawn(move || {
+                                let mut detected = None;
                                 let result = (|| -> Result<(), String> {
                                     let _apartment = ble::Apartment::enter()?;
                                     let endpoint = Endpoint::Ble {
@@ -648,22 +721,19 @@ impl Mux {
                                             && !ble::ENROLLING.load(Ordering::SeqCst)
                                             && Instant::now() < connect_deadline
                                             && shared.lock().is_ok_and(|h| {
-                                                h.records
-                                                    .get(&r.device)
-                                                    .is_some_and(|n| n.pair_id == r.pair_id)
-                                                    && h.ble_pairing.as_ref().is_none_or(|p| {
-                                                        p.device == r.device
-                                                            || p.deadline <= Instant::now()
-                                                            || routes.lock().is_ok_and(|m| {
-                                                                m.get(&p.device).is_some_and(
-                                                                    |route| {
-                                                                        route
-                                                                            .ready
-                                                                            .load(Ordering::SeqCst)
-                                                                    },
-                                                                )
+                                                h.records.get(&r.device).is_some_and(|n| {
+                                                    n.pair_id == r.pair_id
+                                                        && n.transport == r.transport
+                                                        && n.key == r.key
+                                                }) && h.ble_pairing.as_ref().is_none_or(|p| {
+                                                    p.device == r.device
+                                                        || p.deadline <= Instant::now()
+                                                        || routes.lock().is_ok_and(|m| {
+                                                            m.get(&p.device).is_some_and(|route| {
+                                                                route.ready.load(Ordering::SeqCst)
                                                             })
-                                                    })
+                                                        })
+                                                })
                                             })
                                     };
                                     let link = {
@@ -679,8 +749,13 @@ impl Mux {
                                             }
                                             thread::sleep(Duration::from_millis(20));
                                         };
-                                        runtime_step(&shared, &endpoint, RuntimeStep::Connecting);
-                                        let step = |step| runtime_step(&shared, &endpoint, step);
+                                        let step = |step| {
+                                            clock.step(step);
+                                            if step != RuntimeStep::DeviceOpen {
+                                                runtime_step(&shared, &endpoint, step);
+                                            }
+                                        };
+                                        step(RuntimeStep::Connecting);
                                         let result = ble::RuntimeLink::connect(
                                             &target, &active, &step, generation, attempt,
                                         );
@@ -694,6 +769,9 @@ impl Mux {
                                         ));
                                     }
                                     let writer = link.writer()?;
+                                    if discovery::timing() {
+                                        eprintln!("[ble-payload] generation={generation} att_payload={payload}");
+                                    }
                                     ready.store(true, Ordering::SeqCst);
                                     if let Ok(mut h) = shared.lock() {
                                         h.ble_error = None;
@@ -707,6 +785,7 @@ impl Mux {
                                     let writer_lifetime = lifetime.clone();
                                     let writer_record = r.clone();
                                     let failure = writer_failure.clone();
+                                    let shutdown_queue = receive.clone();
                                     let writer_thread = thread::spawn(move || {
                                         let result = (|| -> Result<(), String> {
                                             let _apartment = ble::Apartment::enter()?;
@@ -730,11 +809,15 @@ impl Mux {
                                                             q,
                                                             Duration::from_millis(100),
                                                             |q| {
-                                                                q.required.is_empty()
+                                                                writer_alive.load(Ordering::SeqCst)
+                                                                    && q.required.is_empty()
                                                                     && q.urgent.is_empty()
                                                             },
                                                         )
                                                         .map_err(|_| "ble_queue_lock")?;
+                                                    if !writer_alive.load(Ordering::SeqCst) {
+                                                        break;
+                                                    }
                                                     if stats_at.elapsed() >= Duration::from_secs(10)
                                                     {
                                                         eprintln!("[esp32-ble] tx_stats generation={generation} elapsed_ms={} tx={sent:?} fragments={fragments} depth={} high={} oldest_ms={} send_max_ms={} att_payload={}",
@@ -900,6 +983,7 @@ impl Mux {
                                                         };
                                                         if !first_control {
                                                             first_control = true;
+                                                            clock.step(RuntimeStep::ControlFrame);
                                                             runtime_step(
                                                                 &shared,
                                                                 &endpoint,
@@ -941,7 +1025,7 @@ impl Mux {
                                                     _ => {}
                                                 }
                                             }
-                                            thread::sleep(Duration::from_millis(2));
+                                            link.wait()?;
                                         }
                                         Ok(())
                                     })();
@@ -951,6 +1035,12 @@ impl Mux {
                                         }
                                     }
                                     alive.store(false, Ordering::SeqCst);
+                                    detected = Some(Instant::now());
+                                    // Synchronize with the wait predicate to avoid losing
+                                    // a shutdown between checking alive and sleeping.
+                                    if let Ok(_queue) = shutdown_queue.0.lock() {
+                                        shutdown_queue.1.notify_one();
+                                    }
                                     snapshots.clear(&endpoint);
                                     let _ = writer_thread.join();
                                     if let Ok(mut failure) = writer_failure.lock() {
@@ -961,9 +1051,14 @@ impl Mux {
                                     receive_result
                                 })();
                                 alive.store(false, Ordering::SeqCst);
+                                let detected = detected.unwrap_or_else(Instant::now);
+                                let recover = clock.retired(detected);
                                 let retired = routes.lock().ok().and_then(|mut m| {
                                     if m.get(&r.device).is_some_and(|p| p.generation == generation)
                                     {
+                                        if recover {
+                                            let _ = lost_tx.send((r.device.clone(), detected));
+                                        }
                                         m.remove(&r.device)
                                     } else {
                                         None
@@ -1002,8 +1097,7 @@ impl Mux {
                         }
                     }
                 }
-                next = Instant::now() + Duration::from_secs(delay);
-                delay = (delay + 5).min(30);
+                schedule.after_scan(Instant::now());
             }
             if let Ok(m) = all_routes.lock() {
                 for r in m.values() {
@@ -1057,6 +1151,36 @@ impl Mux {
             h.wifi_error = Some(reason.into());
         }
     }
+    fn attempt(&self, ep: &Endpoint) -> Option<Arc<Attempt>> {
+        let Endpoint::Ble { device, generation } = ep else {
+            return None;
+        };
+        let routes = self.routes.lock().ok()?;
+        routes
+            .get(device)
+            .filter(|r| {
+                r.generation == *generation
+                    && r.ready.load(Ordering::SeqCst)
+                    && r.alive.load(Ordering::SeqCst)
+            })
+            .map(|r| r.attempt.clone())
+    }
+
+    pub(super) fn host_step(&self, shared: &Mutex<HostState>, ep: &Endpoint, step: RuntimeStep) {
+        runtime_step(shared, ep, step);
+        if discovery::timing() {
+            if let Some(clock) = self.attempt(ep) {
+                clock.step(step);
+            }
+        }
+    }
+
+    pub(super) fn mark_online(&self, ep: &Endpoint) {
+        if let Some(clock) = self.attempt(ep) {
+            clock.ready(Instant::now());
+        }
+    }
+
     pub fn active(&self, ep: &Endpoint) -> bool {
         match ep {
             Endpoint::Wifi(_) => self.control.is_some(),
@@ -1306,6 +1430,7 @@ mod isolation_tests {
             "AABBCCDDEEFF".into(),
             Route {
                 generation: 5,
+                attempt: Arc::new(Window::new(Instant::now(), "initial").start(Instant::now(), 5)),
                 send: receive.clone(),
                 failure: Arc::default(),
                 grants: GrantSends::default(),
@@ -1330,6 +1455,65 @@ mod isolation_tests {
             endpoint,
         )
     }
+    #[test]
+    fn repeated_ble_retirement_ignores_wifi_and_stale_generations() {
+        let (mux, tx, _audio, _, _) = isolated();
+        let mut buf = [0; 64];
+        let device = "AABBCCDDEEFF".to_string();
+        for generation in 1..=100 {
+            let endpoint = Endpoint::Ble {
+                device: device.clone(),
+                generation,
+            };
+            let stale = Endpoint::Ble {
+                device: device.clone(),
+                generation: generation - 1,
+            };
+            let now = Instant::now();
+            let clock = Arc::new(Window::new(now, "reconnect").start(now, generation));
+            {
+                let mut routes = mux.routes.lock().unwrap();
+                let r = routes.get_mut(&device).unwrap();
+                r.generation = generation;
+                r.attempt = clock.clone();
+                r.alive = Arc::new(AtomicBool::new(true));
+                r.ready.store(false, Ordering::SeqCst);
+                r.failure = Arc::default();
+            }
+            mux.mark_online(&endpoint);
+            mux.mark_online(&Endpoint::Wifi("127.0.0.1:3334".parse().unwrap()));
+            assert!(mux.attempt(&endpoint).is_none());
+            mux.routes
+                .lock()
+                .unwrap()
+                .get(&device)
+                .unwrap()
+                .ready
+                .store(true, Ordering::SeqCst);
+            mux.mark_online(&stale);
+            mux.close(&stale);
+            assert!(mux.active(&endpoint));
+            assert!(!clock.is_online());
+            for (source, byte) in [(stale, 0), (endpoint.clone(), 1), (endpoint.clone(), 2)] {
+                tx.try_send(Packet {
+                    endpoint: source,
+                    at: now,
+                    bytes: vec![byte],
+                })
+                .unwrap();
+            }
+            for expected in [1, 2] {
+                let (n, source, _) = mux.recv_from(&mut buf).unwrap();
+                assert_eq!((n, source, buf[0]), (1, endpoint.clone(), expected));
+            }
+            mux.mark_online(&endpoint);
+            mux.close(&endpoint);
+            assert!(clock.retired(Instant::now()));
+            assert!(!mux.active(&endpoint));
+            assert!(mux.recv_from(&mut buf).is_err());
+        }
+    }
+
     #[test]
     fn required_lane_survives_urgent_bursts_and_exact_retries_coalesce() {
         let mut queue = OutboundQueue::default();

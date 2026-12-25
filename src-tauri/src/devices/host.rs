@@ -1,4 +1,4 @@
-use super::transport::{runtime_step, RuntimePairing, RuntimeStep, Traffic};
+use super::transport::{RuntimePairing, RuntimeStep, Traffic};
 use super::{
     audio::{AudioFormat, Bridge, Codec},
     control::{Controls, Frame, Kind},
@@ -34,7 +34,7 @@ pub struct Evidence {
 pub struct HostState {
     pub interruption: Option<String>,
     pub retry: bool,
-    pub records: HashMap<String, Record>,
+    pub records: Arc<HashMap<String, Record>>,
     pub evidence: HashMap<String, Evidence>,
     pub error: Option<String>,
     pub ready: bool,
@@ -48,6 +48,14 @@ pub struct HostState {
     pub runtime: Runtime,
     pub sessions: HashMap<String, (String, String)>,
 }
+impl HostState {
+    // The host holds one immutable view per receive cycle. Only settings
+    // changes need to copy records while such a view is still in use.
+    pub(super) fn records_mut(&mut self) -> &mut HashMap<String, Record> {
+        Arc::make_mut(&mut self.records)
+    }
+}
+
 #[derive(Default)]
 struct RawWire {
     offered: bool,
@@ -108,6 +116,7 @@ struct Peer {
     authenticated: bool,
     phase: String,
     runtime_ready: bool,
+    reported_online: bool,
     final_proof: Option<(String, String)>,
     seq: u32,
     last_state: Instant,
@@ -789,6 +798,7 @@ fn run(
                             authenticated: false,
                             phase: String::new(),
                             runtime_ready: false,
+                            reported_online: false,
                             final_proof: None,
                             seq: 0,
                             last_state: Instant::now(),
@@ -856,7 +866,7 @@ fn run(
                         p.codec = Codec::new(&key, &p.record.device, &p.dn, &p.hn);
                     }
                     if !p.authenticated {
-                        runtime_step(shared, &source, RuntimeStep::Authenticated);
+                        control.host_step(shared, &source, RuntimeStep::Authenticated);
                     }
                     p.authenticated = true;
                     let _ = control.send_to(
@@ -931,7 +941,7 @@ fn run(
                         continue;
                     }
                     if p.phase != fields[10] {
-                        runtime_step(shared, &source, RuntimeStep::Version);
+                        control.host_step(shared, &source, RuntimeStep::Version);
                     }
                     p.phase = fields[10].into();
                     let mut echo = fields.clone();
@@ -946,7 +956,7 @@ fn run(
                         && unhex(fields[7], 8).is_ok() =>
                 {
                     if p.final_proof.is_none() {
-                        runtime_step(shared, &source, RuntimeStep::FinalProof);
+                        control.host_step(shared, &source, RuntimeStep::FinalProof);
                     }
                     p.final_proof = Some((fields[6].into(), fields[7].into()));
                 }
@@ -1066,7 +1076,7 @@ fn run(
                     let switch_tab = frame.tab_transport();
                     if !switch_tab && frame.seq > p.seq {
                         if p.seq == 0 && frame.idle_management() {
-                            runtime_step(shared, &source, RuntimeStep::IdleState);
+                            control.host_step(shared, &source, RuntimeStep::IdleState);
                         }
                         p.seq = frame.seq;
                         p.last_state = received;
@@ -1419,6 +1429,16 @@ fn run(
             {
                 continue;
             }
+            // Only authenticated, fresh, durably paired BLE peers qualify for
+            // immediate recovery. GATT subscription alone grants nothing.
+            if !p.reported_online
+                && p.record.transport == Transport::Ble
+                && p.runtime_allowed(&records)
+                && p.last_state.elapsed() < Duration::from_secs(2)
+            {
+                control.mark_online(&p.endpoint);
+                p.reported_online = true;
+            }
             if p.last_g.elapsed() >= Duration::from_millis(400) {
                 p.hseq += 1;
                 p.last_g = Instant::now();
@@ -1647,6 +1667,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn receive_snapshot_is_shared_and_isolated_from_transport_changes() {
+        let mut host = HostState::default();
+        let record = paired_record();
+        let id = record.device.clone();
+        host.records_mut().insert(id.clone(), record);
+        let current = host.records.clone();
+        assert!(Arc::ptr_eq(&current, &host.records));
+        host.records_mut().get_mut(&id).unwrap().transport = Transport::Ble;
+        assert_eq!(current[&id].transport, Transport::Wifi);
+        assert_eq!(host.records[&id].transport, Transport::Ble);
+        host.records_mut().clear();
+        assert!(host.records.is_empty());
+        assert_eq!(current.len(), 1);
+    }
+
     fn peer(record: Record, now: Instant) -> Peer {
         Peer {
             record,
@@ -1656,6 +1692,7 @@ mod tests {
             authenticated: false,
             phase: "PAIRED".into(),
             runtime_ready: true,
+            reported_online: false,
             final_proof: None,
             seq: 0,
             last_state: now,
@@ -2052,7 +2089,7 @@ mod tests {
             ready: true,
             ..HostState::default()
         };
-        host.records.insert(device.clone(), record);
+        host.records_mut().insert(device.clone(), record);
         assert!(!request.allowed(&host, true, 3));
         host.runtime.selected = Some(device.clone());
         let bridge = Arc::clone(&host.bridge);
@@ -2064,9 +2101,9 @@ mod tests {
         host.runtime.invalidate += 1;
         assert!(!request.allowed(&host, true, 3));
         host.runtime.invalidate -= 1;
-        host.records.get_mut(&device).unwrap().state = PairState::Quarantined;
+        host.records_mut().get_mut(&device).unwrap().state = PairState::Quarantined;
         assert!(!request.allowed(&host, true, 3));
-        host.records.get_mut(&device).unwrap().state = PairState::Paired;
+        host.records_mut().get_mut(&device).unwrap().state = PairState::Paired;
         drop(session);
         assert!(!request.allowed(&host, true, 3));
         assert!(bridge.lock().unwrap().gate);
