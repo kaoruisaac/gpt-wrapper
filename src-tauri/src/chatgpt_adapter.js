@@ -4,11 +4,7 @@
       !["chatgpt.com", "chat.openai.com"].includes(location.hostname) ||
       window.__GPT_WRAPPER__) return;
 
-  const state = {
-    before: "", timer: null, pendingTranscription: false,
-    sendRequested: false, lastClickedText: null, generation: 0,
-    activeSegment: false, segments: [], segmentVersion: 0, sendClicked: false,
-  };
+  const state = { timer: null, generation: 0, activeSegment: false };
   const cancelTimer = () => {
     if (state.timer !== null) clearInterval(state.timer);
     state.timer = null;
@@ -36,44 +32,23 @@
     q('[data-testid="prompt-textarea"]') ||
     q('form [contenteditable="true"]');
 
-  const composerText = () => {
-    const el = composer();
-    return (el?.value ?? el?.innerText ?? el?.textContent ?? "").trim();
-  };
-
-  const clearSubmittedDraftGuardIfChanged = () => {
-    if (!state.sendClicked || state.activeSegment || composerText() === state.lastClickedText) return;
-    state.sendClicked = false;
-    state.sendRequested = false;
-    state.lastClickedText = null;
-  };
-  // A Send usually clears the composer. Remember that transition so another
-  // intentionally typed draft with identical text can also be submitted later.
-  document.addEventListener("input", clearSubmittedDraftGuardIfChanged, true);
-
-  // An absent/unknown completion signal is not evidence of a final transcript.
-  const transcriptionBusy = () => {
-    const indicator = q('[data-testid="transcription-status"]');
-    if (!indicator) return null;
-    if (indicator.getAttribute("aria-busy") === "true") return true;
-    if (indicator.getAttribute("aria-busy") === "false") return false;
-    return null;
-  };
-
-  // Send is a DOM action, never an Enter keypress. Prefer the observed
-  // Traditional Chinese / English accessible names over unstable test IDs.
+  // Send never depends on the provider's composer markup or contents.
+  // Dot/Chat can expose different input structures and use the same button.
+  const findAriaButton = (root, labels) =>
+    [...root.querySelectorAll("button[aria-label]")].find(
+      (button) => visible(button) && labels.includes(aria(button))
+    );
   const sendButton = () =>
-    matchingAriaButton(CONTROL_LABELS.send) ||
-    matchingAriaButton(["傳送訊息", "Send message", "Send prompt"]);
+    findAriaButton(document, CONTROL_LABELS.send) ||
+    findAriaButton(document, ["傳送訊息", "Send message", "Send prompt"]);
+  const sendReady = (button) =>
+    !!button && visible(button) && button.isConnected !== false &&
+    !button.disabled && button.getAttribute("aria-disabled") !== "true";
 
-  // The composer may be rerendered, so search it first and then fall back to the page.
+  // Other status controls retain their existing composer-first lookup.
   const matchingAriaButton = (labels) => {
-    const find = (root) =>
-      [...root.querySelectorAll("button[aria-label]")].find(
-        (button) => visible(button) && labels.includes(aria(button))
-      );
     const form = composer()?.closest("form");
-    return (form && find(form)) || find(document);
+    return (form && findAriaButton(form, labels)) || findAriaButton(document, labels);
   };
 
   const startStatusObserver = () => {
@@ -83,10 +58,8 @@
       // Dot may keep a visible Send button even when its composer is empty.
       // Use the same control lookup as Explicit Submit, but only show Send
       // (blue) when the button is enabled; otherwise consider Voice or fallback.
-      const send = sendButton();
-      const sendReady = !!send && !send.disabled && send.getAttribute("aria-disabled") !== "true";
       const status = matchingAriaButton(CONTROL_LABELS.stop) ? "working" :
-        sendReady ? "send" :
+        sendReady(sendButton()) ? "send" :
         matchingAriaButton(CONTROL_LABELS.voice) ? "voice" : "fallback";
       if (status === lastStatus) return;
       // Shared host bridge: WebView2 (Windows) or WKScriptMessageHandler
@@ -121,7 +94,7 @@
     });
     update();
     window.addEventListener("pagehide", () => {
-      if (state.timer !== null && state.sendRequested) {
+      if (state.timer !== null) {
         console.warn("[gpt-wrapper] Submit cancelled: page unloaded");
       }
       cancelTimer();
@@ -216,115 +189,50 @@
     },
 
     prepareStart() {
-      if (state.sendClicked) {
-        state.sendRequested = false;
-        state.sendClicked = false;
-        state.lastClickedText = null;
-      }
-      // A queued device Submit belongs to the whole draft, including later segments.
-      if (!state.sendRequested) cancelTimer();
-      state.before = composerText();
       state.activeSegment = true;
-      state.segmentVersion++;
-      if (!state.sendRequested) state.lastClickedText = null;
     },
 
-    // Both keyboard and device PTT use the same completion tracking. The native
-    // send-on-finish fallback must not also enqueue a second Send click.
+    // The host verifies PTT Finish and controls auto-submit. If the native
+    // Finish control itself sent the message, cancel any queued Submit.
     finishPttSegment(nativeSent = false) {
       state.activeSegment = false;
       if (nativeSent) {
         cancelTimer();
-        state.pendingTranscription = false;
-        state.sendRequested = false;
-        state.segments = [];
-        state.segmentVersion++;
-        state.lastClickedText = composerText();
-        state.sendClicked = true;
         console.info("[gpt-wrapper] native dictation Send handled by ChatGPT");
-        return;
       }
-      state.segments.push({
-        before: state.before,
-        finishedAt: Date.now(),
-        busySeen: transcriptionBusy() === true,
-        settled: false,
-      });
-      state.pendingTranscription = true;
-      state.segmentVersion++;
-      console.info("[gpt-wrapper] PTT Finish processed; awaiting transcript readiness");
     },
 
     cancelExplicitSend() {
       cancelTimer();
-      state.pendingTranscription = false;
-      state.sendRequested = false;
-      state.sendClicked = false;
       state.activeSegment = false;
-      state.segments = [];
       console.warn("[gpt-wrapper] pending Submit cancelled");
     },
 
     requestExplicitSend() {
-      // A completed Send must not block later manually typed drafts, while
-      // a still-identical composer is guarded against duplicate device/key taps.
-      clearSubmittedDraftGuardIfChanged();
-      if (state.sendRequested || state.timer !== null) {
-        console.info("[gpt-wrapper] duplicate Submit request ignored");
+      if (state.timer !== null) {
+        console.info("[gpt-wrapper] duplicate pending Submit request ignored");
         return "already-pending";
       }
-      state.sendRequested = true;
       const started = Date.now();
       const generation = ++state.generation;
-      let lastText = null;
-      let stableSince = 0;
-      let lastSegmentVersion = state.segmentVersion;
       console.info("[gpt-wrapper] Submit requested; delivery remains unconfirmed");
 
       const check = () => {
         if (generation !== state.generation) return;
-        const current = composerText();
-        const send = sendButton();
-        const enabled = !!send && visible(send) && send.isConnected &&
-          !send.disabled && send.getAttribute("aria-disabled") !== "true";
-        const busy = transcriptionBusy();
-        for (const segment of state.segments) {
-          if (busy === true) segment.busySeen = true;
-          // Prefer a real busy-to-idle transition if the page exposes one.
-          // ChatGPT currently provides no verified public completion selector;
-          // when absent, require changed text plus a conservative settle window
-          // after the Rust controller verified the Finish button disappeared.
-          const observedCompletion = segment.busySeen && busy === false;
-          const fallbackCompletion = busy !== true &&
-            Date.now() - segment.finishedAt >= 2000;
-          if (current !== segment.before && (observedCompletion || fallbackCompletion)) {
-            segment.settled = true;
-          }
-        }
-        const settled = !state.activeSegment && busy !== true &&
-          state.segments.every((segment) => segment.settled);
-        if (current !== lastText || !enabled || !settled ||
-            lastSegmentVersion !== state.segmentVersion) {
-          lastText = current;
-          stableSince = Date.now();
-          lastSegmentVersion = state.segmentVersion;
-        }
-        if (current && settled && enabled &&
-            current !== state.lastClickedText && Date.now() - stableSince >= 1000) {
-          cancelTimer();
-          state.pendingTranscription = false;
-          state.segments = [];
-          state.lastClickedText = current;
-          state.sendClicked = true;
-          send.click();
-          console.info("[gpt-wrapper] Send button clicked; delivery unconfirmed");
-          return;
-        }
         if (Date.now() - started >= 15000) {
           cancelTimer();
-          state.sendRequested = false;
-          console.warn("[gpt-wrapper] Submit timed out: transcript/draft/Send unavailable; draft remains unsent");
+          console.warn("[gpt-wrapper] Submit timed out: Send unavailable; draft remains unsent");
+          return;
         }
+        // Wait only for the existing PTT lifecycle to finish and for the
+        // provider's Send control to be enabled. No composer or transcript
+        // inspection, text comparison, or arbitrary settling window.
+        if (state.activeSegment) return;
+        const send = sendButton();
+        if (!sendReady(send)) return;
+        cancelTimer();
+        send.click();
+        console.info("[gpt-wrapper] Send button clicked; delivery unconfirmed");
       };
       state.timer = setInterval(check, 100);
       check();

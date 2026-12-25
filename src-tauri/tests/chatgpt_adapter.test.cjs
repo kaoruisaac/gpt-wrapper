@@ -2,55 +2,41 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
-
 const script = fs.readFileSync(path.join(__dirname, "../src/chatgpt_adapter.js"), "utf8");
 
-function harness(initialText = "", sendLabel = "Send") {
+function harness(sendLabel = "Send") {
   let now = 0;
   let nextTimer = 0;
   const timers = new Map();
-  let busy = false;
-  let indicatorPresent = true;
-  const documentListeners = {};
-  const indicator = { getAttribute(name) { return name === "aria-busy" ? String(busy) : null; } };
-  const composer = {
-    value: initialText,
-    getAttribute(name) { return name === "aria-busy" && busy ? "true" : null; },
-    closest() { return null; },
-  };
+  const queries = [];
+  let present = true;
   const send = {
-    disabled: false,
-    isConnected: true,
-    clicks: 0,
-    getAttribute(name) { return name === "aria-label" ? sendLabel : null; },
-    getBoundingClientRect() { return { width: 20, height: 20 }; },
+    label: sendLabel, disabled: false, ariaDisabled: null,
+    isConnected: true, visible: true, clicks: 0,
+    getAttribute(name) {
+      return name === "aria-label" ? this.label : name === "aria-disabled" ? this.ariaDisabled : null;
+    },
+    getBoundingClientRect() { return { width: this.visible ? 20 : 0, height: this.visible ? 20 : 0 }; },
     click() { this.clicks++; },
   };
   const document = {
     readyState: "loading",
-    querySelector(selector) {
-      if (selector === "textarea#mobile-composer-prompt") return composer;
-      if (selector === '[data-testid="transcription-status"]') return indicatorPresent ? indicator : null;
-      return null;
-    },
-    querySelectorAll(selector) { return selector === "button" || selector === "button[aria-label]" ? [send] : []; },
-    addEventListener(type, callback) { documentListeners[type] = callback; },
+    querySelector(selector) { queries.push(selector); return null; },
+    querySelectorAll(selector) { return present && selector === "button[aria-label]" ? [send] : []; },
+    addEventListener() {},
   };
   const window = { addEventListener() {} };
   window.top = window;
-  const context = {
+  vm.runInNewContext(script, {
     window, document, location: { protocol: "https:", hostname: "chatgpt.com" },
     console: { info() {}, warn() {}, debug() {}, error() {} },
     Date: class extends Date { static now() { return now; } },
     setInterval(callback, delay) { const id = ++nextTimer; timers.set(id, { callback, delay, due: now + delay }); return id; },
     clearInterval(id) { timers.delete(id); },
-  };
-  vm.runInNewContext(script, context);
+  });
   return {
-    api: window.__GPT_WRAPPER__, composer, send,
-    setBusy(value) { busy = value; },
-    emitInput() { documentListeners.input?.(); },
-    removeIndicator() { indicatorPresent = false; },
+    api: window.__GPT_WRAPPER__, send, queries,
+    setPresent(value) { present = value; },
     advance(ms) {
       const end = now + ms;
       while (true) {
@@ -68,217 +54,107 @@ function harness(initialText = "", sendLabel = "Send") {
   };
 }
 
-{
-  const h = harness("Message prefix");
-  h.api.prepareStart();
-  h.setBusy(true);
-  h.api.finishPttSegment();
+// The site's enabled Send control is the source of truth. No composer,
+// text length, transcription test ID or settling delay is required.
+for (const label of ["傳送", "Send", "傳送訊息", "Send message", "Send prompt"]) {
+  const h = harness(label);
   assert.equal(h.api.requestExplicitSend(), "requested");
-  assert.equal(h.api.requestExplicitSend(), "already-pending");
-  h.advance(3000);
-  assert.equal(h.send.clicks, 0, "existing prefix must not count as transcription");
-  h.composer.value = "Message prefix spoken words";
-  h.setBusy(false);
-  h.advance(1200);
-  assert.equal(h.send.clicks, 1);
-  assert.equal(h.api.requestExplicitSend(), "already-pending");
-  h.api.prepareStart();
-  h.setBusy(true);
-  h.api.finishPttSegment();
-  h.composer.value = "Message prefix spoken words next draft";
-  h.setBusy(false);
-  assert.equal(h.api.requestExplicitSend(), "requested");
-  h.advance(1200);
-  assert.equal(h.send.clicks, 2, "a later draft may be sent once");
-}
-
-{
-  const h = harness("first segment");
-  h.api.prepareStart();
-  h.setBusy(true);
-  h.api.finishPttSegment();
-  h.composer.value = "first segment second segment";
-  h.setBusy(false);
-  h.api.requestExplicitSend();
-  h.advance(1200);
-  assert.equal(h.send.clicks, 1, "multiple segments should send together");
-}
-
-{
-  const h = harness("");
-  h.api.requestExplicitSend();
+  assert.equal(h.send.clicks, 1, label + ": enabled Send clicks immediately without a composer");
+  assert.deepEqual(h.queries, [], "Submit does not query a composer or transcription indicator");
   h.advance(16000);
-  assert.equal(h.send.clicks, 0, "empty draft must time out without a click");
-  h.composer.value = "manual draft";
-  h.api.requestExplicitSend();
-  h.advance(1200);
+  assert.equal(h.send.clicks, 1, "a request clicks only once");
+  assert.equal(h.api.requestExplicitSend(), "requested");
+  assert.equal(h.send.clicks, 2, "a distinct new user request needs no composer-change evidence");
+}
+
+// Pending requests coalesce; the native or ARIA disabled control must not click.
+for (const property of ["disabled", "ariaDisabled", "visible", "isConnected"]) {
+  const h = harness();
+  h.send[property] = property === "ariaDisabled" ? "true" : property === "disabled";
+  assert.equal(h.api.requestExplicitSend(), "requested");
+  assert.equal(h.api.requestExplicitSend(), "already-pending");
+  h.advance(1000);
+  assert.equal(h.send.clicks, 0);
+  h.send[property] = property === "ariaDisabled" ? "false" : property !== "disabled";
+  h.advance(100);
+  assert.equal(h.send.clicks, 1, "click as soon as control becomes ready: " + property);
+  h.advance(16000);
   assert.equal(h.send.clicks, 1);
 }
 
 {
-  const h = harness("previous segment");
-  h.api.prepareStart();
-  h.setBusy(true);
-  h.api.finishPttSegment();
+  const h = harness("Stop");
   h.api.requestExplicitSend();
-  h.composer.value = "previous segment new words";
-  h.api.cancelExplicitSend();
   h.advance(16000);
-  assert.equal(h.send.clicks, 0, "disconnect cancels a pending send");
+  assert.equal(h.send.clicks, 0, "never click an unrelated control");
+  h.send.label = "Send";
+  h.advance(1000);
+  assert.equal(h.send.clicks, 0, "expired requests never linger");
+  h.api.requestExplicitSend();
+  assert.equal(h.send.clicks, 1, "new explicit request still works");
 }
 
 {
-  const h = harness("typed draft");
+  const h = harness();
+  h.setPresent(false);
+  h.api.requestExplicitSend();
+  h.advance(15000);
+  h.setPresent(true);
+  h.advance(100);
+  assert.equal(h.send.clicks, 0, "missing Send times out without a late click");
+}
+
+{
+  const h = harness();
   h.send.disabled = true;
   h.api.requestExplicitSend();
+  h.api.cancelExplicitSend();
+  h.send.disabled = false;
   h.advance(16000);
-  assert.equal(h.send.clicks, 0, "disabled Send must never be clicked");
+  assert.equal(h.send.clicks, 0, "disconnect/navigation cancellation clears pending send");
 }
 
 {
-  const h = harness("prefix");
+  const h = harness();
   h.api.prepareStart();
-  h.setBusy(true);
-  h.api.finishPttSegment();
   h.api.requestExplicitSend();
-  h.composer.value = "prefix prior segment";
-  h.advance(2500);
-  assert.equal(h.send.clicks, 0, "earlier text cannot complete a busy latest segment");
-  h.setBusy(false);
-  h.advance(1200);
+  h.advance(1000);
+  assert.equal(h.send.clicks, 0, "PTT is still held");
+  h.api.finishPttSegment();
+  h.advance(100);
+  assert.equal(h.send.clicks, 1, "after Finish no text or settle gate remains");
+}
+
+{
+  const h = harness();
+  h.send.disabled = true;
+  h.api.requestExplicitSend();
+  h.api.prepareStart();
+  h.send.disabled = false;
+  h.advance(1000);
+  assert.equal(h.send.clicks, 0, "new active PTT keeps pending request from sending mid-segment");
+  h.api.finishPttSegment();
+  h.advance(100);
   assert.equal(h.send.clicks, 1);
 }
 
 {
-  const h = harness("first");
+  const h = harness();
   h.api.prepareStart();
-  h.setBusy(true);
   h.api.finishPttSegment();
-  h.api.requestExplicitSend();
-  h.api.prepareStart();
-  h.composer.value = "first second";
-  h.setBusy(false);
-  h.advance(2000);
-  assert.equal(h.send.clicks, 0, "new active segment keeps queued Submit waiting");
-  h.setBusy(true);
-  h.api.finishPttSegment();
-  h.advance(200);
-  h.setBusy(false);
-  h.advance(1200);
-  assert.equal(h.send.clicks, 1);
-  assert.equal(h.api.requestExplicitSend(), "already-pending");
-}
-
-{
-  const h = harness("first");
-  h.api.prepareStart();
-  h.removeIndicator();
-  h.api.finishPttSegment();
-  h.api.requestExplicitSend();
-  h.composer.value = "first second";
-  h.advance(1900);
-  assert.equal(h.send.clicks, 0, "without an explicit completion signal, Submit must wait beyond the Finish settle window");
-  h.advance(1100);
-  assert.equal(h.send.clicks, 1, "missing unverified test ID must not disable device Submit forever");
-}
-
-{
-  const h = harness("unchanged");
-  h.api.prepareStart();
-  h.removeIndicator();
-  h.api.finishPttSegment();
-  h.api.requestExplicitSend();
   h.advance(16000);
-  assert.equal(h.send.clicks, 0, "no new transcript must not send old draft even with fallback");
-}
-
-{
-  const h = harness("manual draft", "傳送");
-  assert.equal(h.api.requestExplicitSend(), "requested");
-  h.advance(1200);
-  assert.equal(h.send.clicks, 1, "Traditional Chinese Send label must be supported");
-  assert.equal(h.api.requestExplicitSend(), "already-pending", "same draft cannot submit twice");
-  h.composer.value = "another manually typed draft";
-  assert.equal(h.api.requestExplicitSend(), "requested");
-  h.advance(1200);
-  assert.equal(h.send.clicks, 2, "newly typed draft after a successful Send must be allowed");
-  h.composer.value = "";
-  h.emitInput();
-  h.composer.value = "another manually typed draft";
-  h.emitInput();
-  assert.equal(h.api.requestExplicitSend(), "requested");
-  h.advance(1200);
-  assert.equal(h.send.clicks, 3, "same text in a new draft after composer cleared is not a duplicate");
-}
-
-{
-  const h = harness("draft", "Stop");
+  assert.equal(h.send.clicks, 0, "PTT Finish alone never submits when auto-submit is off");
   h.api.requestExplicitSend();
-  h.advance(16000);
-  assert.equal(h.send.clicks, 0, "must only click a recognized Send control");
+  assert.equal(h.send.clicks, 1, "explicit or auto-submit request uses the same path");
 }
 
 {
-  const h = harness("");
+  const h = harness();
   h.api.prepareStart();
-  h.removeIndicator();
   h.api.requestExplicitSend();
-  h.composer.value = "speech appeared before release";
-  h.advance(4000);
-  assert.equal(h.send.clicks, 0, "pending dictation must never be submitted while held");
-  h.api.finishPttSegment();
-  h.advance(3500);
-  assert.equal(h.send.clicks, 1, "a held Submit should proceed after Finish and fallback settling");
-}
-
-{
-  const h = harness("first");
-  h.api.prepareStart();
-  h.setBusy(true);
-  h.api.finishPttSegment();
-  h.api.requestExplicitSend();
-  h.composer.value = "first second";
-  h.api.cancelExplicitSend(); // pagehide/navigation calls the same cancellation path
-  h.setBusy(false);
+  h.api.finishPttSegment(true);
   h.advance(16000);
-  assert.equal(h.send.clicks, 0);
+  assert.equal(h.send.clicks, 0, "native send-on-finish cancels the queued duplicate");
 }
 
-{
-  const h = harness("original draft");
-  h.api.prepareStart();
-  h.removeIndicator();
-  h.api.finishPttSegment(); // keyboard and device share this callback
-  h.composer.value = "original draft spoken text";
-  h.advance(16000);
-  assert.equal(h.send.clicks, 0, "PTT completion alone never submits when auto-submit is off");
-  assert.equal(h.composer.value, "original draft spoken text", "draft stays editable");
-  assert.equal(h.api.requestExplicitSend(), "requested", "explicit Submit remains available");
-  h.advance(3500);
-  assert.equal(h.send.clicks, 1);
-}
-
-{
-  const h = harness("prefix");
-  h.api.prepareStart();
-  h.removeIndicator();
-  h.api.finishPttSegment();
-  h.api.requestExplicitSend(); // both PTT sources call this when auto-submit is on
-  h.composer.value = "prefix dictation";
-  h.advance(3500);
-  assert.equal(h.send.clicks, 1, "auto-submit uses the same guarded Send path");
-}
-
-{
-  const h = harness("prefix");
-  h.api.prepareStart();
-  h.api.requestExplicitSend(); // queued explicit Submit, already dispatched in another code path
-  h.api.finishPttSegment(true); // native Finish control submitted to ChatGPT directly
-  h.advance(16000);
-  assert.equal(h.send.clicks, 0, "native send-on-finish must cancel pending duplicate Send");
-  h.api.requestExplicitSend();
-  h.advance(16000);
-  assert.equal(h.send.clicks, 0, "same draft must not send again after native Submit");
-}
-
-console.log("chatgpt_adapter explicit-send and unified PTT tests passed");
+console.log("chatgpt_adapter button-only explicit-send and unified PTT tests passed");
