@@ -3884,6 +3884,49 @@ fn request_explicit_send(app_handle: &AppHandle, tab_id: usize) {
     }
 }
 
+// A Send requires a positively identified foreground main window. A missing
+// window or a failed native query is not permission to send into a hidden tab.
+fn submit_can_send(
+    tray_hidden: bool,
+    visible: Option<bool>,
+    minimized: Option<bool>,
+    focused: Option<bool>,
+) -> bool {
+    !tray_hidden && visible == Some(true) && minimized == Some(false) && focused == Some(true)
+}
+
+// Used before device target capture and again before any explicit Submit can
+// enter the deferred PTT queue. Wake presses never turn into a Send even if
+// the native restore succeeds synchronously.
+fn consume_background_submit(app: &AppHandle, tracker: &PttTracker) -> bool {
+    let tray_hidden = app
+        .state::<TrayVisibilityState>()
+        .tray_hidden
+        .load(Ordering::SeqCst);
+    let Some(window) = app.get_window(MAIN_WINDOW_LABEL) else {
+        eprintln!("[gpt-wrapper] Submit refused: main window missing");
+        return true;
+    };
+    if submit_can_send(
+        tray_hidden,
+        window.is_visible().ok(),
+        window.is_minimized().ok(),
+        platform::is_foreground_window(&window),
+    ) {
+        return false;
+    }
+    switch_tabs_gesture::cancel_all(app);
+    tab_combo_gesture::cancel_all(app);
+    if tray_hidden && !tracker.safe_for_background_switch() {
+        // Tray restoration discards the standby tab; preserve the existing
+        // guard against interfering with an in-flight PTT/Finish.
+        eprintln!("[gpt-wrapper] tray Submit wake rejected: PTT/Finish still active");
+    } else {
+        activate_existing_main_window(app);
+    }
+    true
+}
+
 // Keyboard dispatch and authenticated X1 device input converge here. Device input
 // crosses the session/selection/sequence boundary in devices::runtime first.
 fn handle_ptt_event(app_handle: &AppHandle, event: PttEvent, tracker: &Arc<PttTracker>) {
@@ -3897,18 +3940,12 @@ fn handle_ptt_event(app_handle: &AppHandle, event: PttEvent, tracker: &Arc<PttTr
         switch_tabs_gesture::cancel_all(app_handle);
         tab_combo_gesture::cancel_all(app_handle);
     }
-    // A tray-only Submit is exclusively a wake action, never a deferred Send.
-    if app_handle
-        .state::<TrayVisibilityState>()
-        .tray_hidden
-        .load(Ordering::SeqCst)
-        && matches!(event, PttEvent::SubmitKeyboard(_) | PttEvent::SubmitDevice)
+    // A background Submit is exclusively a wake action, never a deferred Send.
+    if matches!(
+        event,
+        PttEvent::SubmitKeyboard(_) | PttEvent::SubmitDevice | PttEvent::SubmitDeviceAt(_)
+    ) && consume_background_submit(app_handle, tracker)
     {
-        if tracker.safe_for_background_switch() {
-            restore_main_window_from_tray(app_handle);
-        } else {
-            eprintln!("[gpt-wrapper] tray Submit wake rejected: PTT/Finish still active");
-        }
         return;
     }
     if tracker.defer_during_finish(event) {
@@ -5020,6 +5057,26 @@ mod ptt_tests {
         assert!(script.contains("Transcribe and send"));
         assert!(script.contains("nativeSend"));
         assert!(script.contains("finish.nativeSend ? \"unsafe\" : \"safe\""));
+    }
+
+    #[test]
+    fn explicit_submit_requires_visible_non_minimized_focused_main_window() {
+        for tray_hidden in [false, true] {
+            for visible in [None, Some(false), Some(true)] {
+                for minimized in [None, Some(false), Some(true)] {
+                    for focused in [None, Some(false), Some(true)] {
+                        assert_eq!(
+                            submit_can_send(tray_hidden, visible, minimized, focused),
+                            !tray_hidden
+                                && visible == Some(true)
+                                && minimized == Some(false)
+                                && focused == Some(true),
+                            "tray={tray_hidden}, visible={visible:?}, minimized={minimized:?}, focused={focused:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

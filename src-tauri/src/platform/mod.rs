@@ -16,7 +16,7 @@
 //!   finished(id, url, success))` with per-navigation identities.
 //! - `stop_loading`, `open_in_system_browser`, `configure_tab_builder`,
 //!   `install_link_context_menu`, `install_external_new_window_handler`.
-//! - `track_project_bookmark_menu`, `restore_to_foreground`.
+//! - `track_project_bookmark_menu`, `is_foreground_window`, `restore_to_foreground`.
 //! - macOS overlay helpers (`hide_overlay`, `show_overlay_without_activation`,
 //!   `make_overlay_transparent`, `play_sound_file`); Windows keeps its Win32
 //!   overlay/PlaySoundW code inside the notification modules under cfg(windows).

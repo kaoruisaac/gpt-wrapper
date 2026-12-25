@@ -22,7 +22,7 @@ use windows::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON},
         Shell::ShellExecuteW,
         WindowsAndMessaging::{
-            AppendMenuW, CreatePopupMenu, DestroyMenu, GetWindowPlacement, IsIconic,
+            AppendMenuW, CreatePopupMenu, DestroyMenu, GetForegroundWindow, GetWindowPlacement, IsIconic,
             SetForegroundWindow, ShowWindow, TrackPopupMenuEx, MF_CHECKED, MF_STRING, SW_RESTORE,
             SW_SHOWMAXIMIZED, SW_SHOWNORMAL, TPM_LEFTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD,
             TPM_RIGHTALIGN, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
@@ -526,6 +526,12 @@ pub fn track_project_bookmark_menu(
             .checked_sub(2)
             .and_then(|index| settings.projects.get(index).map(|p| p.id))
     })
+}
+
+/// Compare the foreground top-level HWND, not the child WebView focus.
+pub fn is_foreground_window(window: &Window) -> Option<bool> {
+    let hwnd = window.hwnd().ok()?;
+    Some(unsafe { GetForegroundWindow() == hwnd })
 }
 
 // SW_RESTORE must only run for minimized windows: it unmaximizes visible

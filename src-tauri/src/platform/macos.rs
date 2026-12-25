@@ -33,7 +33,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSPanel,
-    NSSound, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSRunningApplication, NSSound, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSError, NSNumber, NSObjectProtocol, NSPoint, NSProcessInfo, NSString,
@@ -1057,6 +1057,12 @@ pub fn track_project_bookmark_menu(
 // ---------------------------------------------------------------------------
 // Window focus and non-activating overlays
 // ---------------------------------------------------------------------------
+
+/// A key window in an inactive application must not receive a Submit.
+pub fn is_foreground_window(window: &Window) -> Option<bool> {
+    let focused = window.is_focused().ok()?;
+    Some(focused && NSRunningApplication::currentApplication().isActive())
+}
 
 /// Unhides the app, de-miniaturizes and focuses the window. Zoomed/full-screen
 /// state is left exactly as the user had it (no implicit maximize/restore).

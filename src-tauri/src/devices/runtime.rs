@@ -272,12 +272,7 @@ pub(super) fn dispatch_guarded(
                 tracker,
             ),
             Kind::Submit => {
-                if target
-                    .state::<crate::TrayVisibilityState>()
-                    .tray_hidden
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    crate::handle_ptt_event(&target, crate::PttEvent::SubmitDevice, tracker);
+                if crate::consume_background_submit(&target, tracker) {
                     return;
                 }
                 let tab = match tracker
