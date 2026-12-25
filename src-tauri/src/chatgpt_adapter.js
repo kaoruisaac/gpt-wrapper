@@ -80,8 +80,13 @@
     let lastStatus = null;
     let pending = null;
     const update = () => {
+      // Dot may keep a visible Send button even when its composer is empty.
+      // Use the same control lookup as Explicit Submit, but only show Send
+      // (blue) when the button is enabled; otherwise consider Voice or fallback.
+      const send = sendButton();
+      const sendReady = !!send && !send.disabled && send.getAttribute("aria-disabled") !== "true";
       const status = matchingAriaButton(CONTROL_LABELS.stop) ? "working" :
-        matchingAriaButton(CONTROL_LABELS.send) ? "send" :
+        sendReady ? "send" :
         matchingAriaButton(CONTROL_LABELS.voice) ? "voice" : "fallback";
       if (status === lastStatus) return;
       // Shared host bridge: WebView2 (Windows) or WKScriptMessageHandler

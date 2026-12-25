@@ -11,10 +11,16 @@ function harness(channel = true) {
   const timers = [];
   let observe;
   let fail = false;
-  const button = (label) => ({
-    getAttribute: (name) => name === "aria-label" ? label : null,
-    getBoundingClientRect: () => ({ width: 10, height: 10 }),
-  });
+  const button = (control) => {
+    const { label, disabled = false, ariaDisabled = null, visible = true } =
+      typeof control === "string" ? { label: control } : control;
+    return {
+      disabled,
+      getAttribute: (name) => name === "aria-label" ? label
+        : name === "aria-disabled" ? ariaDisabled : null,
+      getBoundingClientRect: () => ({ width: visible ? 10 : 0, height: visible ? 10 : 0 }),
+    };
+  };
   const document = {
     readyState: "complete",
     documentElement: {},
@@ -77,6 +83,34 @@ dictation.change();
 assert.deepEqual(dictation.sent.map((raw) => JSON.parse(raw).status), [
   "fallback", "voice", "send", "working", "voice", "fallback",
 ]);
+
+// Dot may keep a visible Send control while the composer is empty.
+// Only an enabled control can mark the tab Send (blue).
+const dot = harness();
+const ariaDisabledSend = { label: "傳送", ariaDisabled: "true" };
+const nativeDisabledSend = { label: "Send", disabled: true };
+dot.change(ariaDisabledSend, "聽寫");
+dot.change({ label: "傳送", ariaDisabled: "false" }, "聽寫");
+dot.change(nativeDisabledSend, "Start Voice");
+dot.change(nativeDisabledSend);
+dot.change({ label: "Send", visible: false }, "Start Voice");
+dot.change("Send", "Start Voice");
+dot.change("Stop", "Send", "Start Voice");
+dot.change(ariaDisabledSend, "聽寫");
+assert.deepEqual(dot.sent.map((raw) => JSON.parse(raw).status), [
+  "fallback", "voice", "send", "voice", "fallback", "voice", "send", "working", "voice",
+]);
+
+// The Tab indicator recognizes the same fallback labels as Explicit Submit.
+for (const label of ["傳送訊息", "Send message", "Send prompt"]) {
+  const fallback = harness();
+  fallback.change({ label, ariaDisabled: "true" }, "聽寫");
+  fallback.change({ label, ariaDisabled: "false" }, "聽寫");
+  fallback.change({ label, disabled: true }, "聽寫");
+  assert.deepEqual(fallback.sent.map((raw) => JSON.parse(raw).status), [
+    "fallback", "voice", "send", "voice",
+  ]);
+}
 
 const missing = harness(false);
 assert.equal(missing.sent.length, 0);
